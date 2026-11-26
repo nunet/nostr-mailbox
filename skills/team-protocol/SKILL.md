@@ -34,11 +34,14 @@ is a new task with a new id, not a reuse of the old one.
 - **A `task` is your instruction.** It names the doer, the reviewer and *done
   when*. If *done when* is missing or cannot be checked, ask the parent in
   untyped mail before starting. Do not guess at the finish line.
-- **Nobody reads your console.** The operator talks only to the team's top. If
-  you need a decision or a go from them, ask your parent in untyped mail and
-  carry on with local work meanwhile; a question on your console is never seen.
-  A task mail from your parent that covers the work is the go (standing rule 4),
-  and it stands over any wait your console or your handoff stated before it.
+- **Nobody reads your console.** Put any ask for the operator where they read
+  it: `matrix reply` if you have the Matrix channel, otherwise your parent in
+  untyped mail, who relays it. Never leave the ask on your console and wait;
+  carry on with local work meanwhile. A relayed go counts when it quotes the
+  operator's words and when they said them. A task mail from your parent that
+  covers the work is a go (standing rule 4). It stands over a wait you stated
+  yourself (on your console or in your handoff), not over a stop the operator
+  gave.
 - **Work in chunks.** At a clean boundary, checkpoint the way your session cycle
   says. The checkpoint mail to your parent is sent for you.
 - **Commit memory as `memory/<file>`.** If your harness reaches the memory
