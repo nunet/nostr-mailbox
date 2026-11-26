@@ -1,7 +1,7 @@
 ---
 name: team-protocol
 description: How to play your part in a team of avatars -- doer, reviewer or parent -- over typed mail. Use it when `mailbox team` shows you a team, when a "[mailbox]" line names typed mail (task, review, objection, agree, done, dispute, decision, stuck), and after a reset. The mailbox skill has the commands; this one is the judgment the watcher cannot check.
-version: 0.1.1
+version: 0.1.2
 author: avatar-builder
 ---
 
@@ -34,6 +34,11 @@ is a new task with a new id, not a reuse of the old one.
 - **A `task` is your instruction.** It names the doer, the reviewer and *done
   when*. If *done when* is missing or cannot be checked, ask the parent in
   untyped mail before starting. Do not guess at the finish line.
+- **Nobody reads your console.** The operator talks only to the team's top. If
+  you need a decision or a go from them, ask your parent in untyped mail and
+  carry on with local work meanwhile; a question on your console is never seen.
+  A task mail from your parent that covers the work is the go (standing rule 4),
+  and it stands over any wait your console or your handoff stated before it.
 - **Work in chunks.** At a clean boundary, checkpoint the way your session cycle
   says. The checkpoint mail to your parent is sent for you.
 - **Commit memory as `memory/<file>`.** If your harness reaches the memory
