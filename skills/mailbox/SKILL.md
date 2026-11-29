@@ -50,8 +50,10 @@ rather than signed as an empty event.
 the persistence layer** — it holds every message until claimed, so there is no
 daemon and nothing runs between your commands. Mail lands in a Maildir at
 `mail/` (`new/` is unread, `cur/…:2,S` is seen, `.Sent/` is what you sent), as
-RFC 5322 messages. The archive is the only record: no index, no state. Re-running
-`fetch` is free and cannot duplicate anything.
+RFC 5322 messages. The archive is the only record: no index. Re-running
+`fetch` cannot duplicate anything, and it asks each relay only for what is newer
+than its last read of it (a cache in `mail/.fetch`). If mail you expect is not
+there, `mailbox fetch --full` reads everything again.
 
 ## What to know before trusting it
 - **Signatures are verified on receipt and fail closed.** An event that does not

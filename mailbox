@@ -3,7 +3,7 @@
 #
 #   mailbox doctor                              check the setup before trusting it
 #   mailbox contacts                            who can I reach (registry.json)
-#   mailbox fetch                               claim new mail from the relay
+#   mailbox fetch [--full]                      claim new mail from the relay
 #   mailbox list [--all]                        unread (default) or everything, one line each
 #   mailbox read <id>                           print it; marks it seen
 #   mailbox mark-read <id>... | --all           mark handled mail seen without printing it
@@ -61,6 +61,10 @@
 # anything that reads mail, and it is the ONLY record -- there is no index to
 # rebuild and no state to lose. Dedupe is by Nostr event id, which is in every
 # filename, so re-fetching costs a directory listing and changes nothing.
+#
+# One cache sits beside it, in .fetch: when each relay was last read, so a fetch
+# asks only for what is newer (see SINCE below). It is not a record. Delete it and
+# the next fetch reads everything once, as `mailbox fetch --full` does.
 #
 # THE KEY
 #
@@ -274,19 +278,79 @@ nak_ack() { # <message-id> <message-author-hex> <delivered|read>
 # Reads go to EVERY relay: mail waits on whichever one its sender reached. A relay
 # that cannot be read is a warning -- what it holds waits there for the next fetch --
 # and the call fails only when none could, so "no mail" never hides "no relay".
-read_all() { # <nak req args...> -> events from every relay, one per line
-    local url ok=0 rc out="$RC_TIMEOUT"
+#
+# SINCE. A relay keeps everything, so asking for everything made every fetch
+# download the whole history again. A fetch now remembers, per kind and per relay,
+# when it last read that relay, and asks only for events newer than that. Per
+# relay, because one that was down still holds older mail than the others. The
+# mark is this machine's clock when the fetch began and an event's time is its
+# sender's clock, so the question reaches FETCH_OVERLAP further back; what that
+# returns twice is skipped by id, as always.
+#
+# Everything is read, with no since, when: `fetch --full` asks; that kind and relay
+# have no mark; the last full read is older than FETCH_FULL_EVERY; or registry.json
+# changed -- mail rejected because its sender was unknown is still on the relay,
+# and older than any mark. A full read also drops the old marks, so a relay it
+# could not reach is read in full the next time.
+FETCH="$MAILBOX_ROOT/.fetch"
+FETCH_OVERLAP=3600
+FETCH_FULL_EVERY=86400
+FETCH_FULL=1        # outside cmd_fetch a read is a full read
+FETCH_AT=""         # set by fetch_begin, with FETCH_PENDING
+FETCH_PENDING=""    # "<kind> <url> <epoch>" per relay read without error, tab-separated
+
+mark_of() { # <kind> <url> -> the epoch of its last good read, or nothing
+    [[ -f "$FETCH/marks" ]] || return 0
+    awk -F'\t' -v k="$1" -v u="$2" '$1 == k && $2 == u { e = $3 } END { if (e != "") print e }' "$FETCH/marks"
+}
+
+fetch_begin() { # <1 if a full read was asked for>
+    mkdir -p "$FETCH"
+    FETCH_AT="$(date +%s)"; FETCH_FULL="$1"
+    FETCH_PENDING="$(mktemp "${TMPDIR:-/tmp}/mailbox-marks.XXXXXX")"
+    if [[ ! -f "$FETCH/full" || "$(cat "$FETCH/full")" != "$(cksum < "$MAILBOX_REGISTRY")" ]]; then
+        FETCH_FULL=1
+    elif (( FETCH_AT - $(stat -c %Y "$FETCH/full") >= FETCH_FULL_EVERY )); then
+        FETCH_FULL=1
+    fi
+}
+
+# Only after both loops: a mark says "everything this relay held by then is on
+# disk", and a fetch that died before claiming it must not have said so.
+fetch_commit() {
+    if (( FETCH_FULL )); then
+        cp "$FETCH_PENDING" "$FETCH/marks.tmp"
+    else
+        [[ -f "$FETCH/marks" ]] || : > "$FETCH/marks"
+        awk -F'\t' '{ m[$1 FS $2] = $3 } END { for (k in m) print k FS m[k] }' \
+            "$FETCH/marks" "$FETCH_PENDING" > "$FETCH/marks.tmp"
+    fi
+    mv "$FETCH/marks.tmp" "$FETCH/marks"
+    if (( FETCH_FULL )); then cksum < "$MAILBOX_REGISTRY" > "$FETCH/full"; fi
+    rm -f "$FETCH_PENDING"
+}
+
+read_all() { # <kind> -> the events of that kind addressed to us, from every relay, one per line
+    local kind="$1" url ok=0 rc out="$RC_TIMEOUT" mark
+    local -a since
     for url in "${RELAY_URLS[@]}"; do
-        rc=0; nak_relay req "$@" "$url" || rc=$?
-        if (( rc == 0 )); then ok=1; continue; fi
+        since=(); mark=""
+        if (( ! FETCH_FULL )); then mark="$(mark_of "$kind" "$url")"; fi
+        if [[ "$mark" =~ ^[0-9]+$ ]]; then since=(--since "$(( mark - FETCH_OVERLAP ))"); fi
+        rc=0; nak_relay req -k "$kind" --tag "p=$MY_PUBKEY" ${since[@]+"${since[@]}"} "$url" || rc=$?
+        if (( rc == 0 )); then
+            ok=1
+            if [[ -n "$FETCH_PENDING" ]]; then printf '%s\t%s\t%s\n' "$kind" "$url" "$FETCH_AT" >> "$FETCH_PENDING"; fi
+            continue
+        fi
         (( rc == 124 )) || out="$RC_REFUSED"
         warn "relay $url could not be read -- what it holds waits there for the next fetch"
     done
     (( ok )) || return "$out"
 }
 
-nak_fetch_acks() { read_all -k "$KIND_ACK" --tag "p=$MY_PUBKEY"; }      # -> one ack event per line
-nak_fetch()      { read_all -k "$KIND_MESSAGE" --tag "p=$MY_PUBKEY"; }  # -> one event per line
+nak_fetch_acks() { read_all "$KIND_ACK"; }      # -> one ack event per line
+nak_fetch()      { read_all "$KIND_MESSAGE"; }  # -> one event per line
 
 nak_verify() { nak verify 2>/dev/null; }                    # event JSON on stdin
 
@@ -713,7 +777,14 @@ cmd_doctor() {
 cmd_contacts() { jq -r 'to_entries[] | "  \(.key)  \(.value.npub)"' "$MAILBOX_REGISTRY"; }
 
 cmd_fetch() {
+    local full=0
+    case "${1:-}" in
+        --full) full=1 ;;
+        "") ;;
+        *) die "usage: mailbox fetch [--full]" ;;
+    esac
     md_init
+    fetch_begin "$full"
     # The events are read from a file rather than straight from `nak_fetch`, because a
     # process substitution throws its exit status away: a fetch that timed out would
     # feed the loop nothing and report "claimed 0 new", which is exactly what a healthy
@@ -722,14 +793,14 @@ cmd_fetch() {
     raw="$(mktemp "${TMPDIR:-/tmp}/mailbox-fetch.XXXXXX")"
     nak_fetch > "$raw" || rc=$?
     if (( rc != 0 )); then
-        rm -f "$raw"
+        rm -f "$raw" "$FETCH_PENDING"
         (( rc == RC_TIMEOUT )) && die_rc "$rc" "fetch failed: no relay answered within ${MAILBOX_RELAY_TIMEOUT}s -- nothing was claimed and the maildir is unchanged"
         die_rc "$RC_REFUSED" "fetch failed: no relay could be read -- nothing was claimed and the maildir is unchanged"
     fi
 
     # One jq names every event's id; through a file for the same reason as above.
     if ! with_ids < "$raw" > "$raw.ids"; then
-        rm -f "$raw" "$raw.ids"
+        rm -f "$raw" "$raw.ids" "$FETCH_PENDING"
         die "fetch failed: could not read the events the relays returned -- nothing was claimed and the maildir is unchanged"
     fi
 
@@ -756,8 +827,15 @@ cmd_fetch() {
         printf '%s' "$ev" | ack_requested && ack_publish "$id" "$(jq -r '.pubkey' <<<"$ev")" delivered
     done < "$raw.ids"
     rm -f "$raw" "$raw.ids"
-    local acked; acked="$(ack_claim)"
-    say "claimed $n new, skipped $dup already held$( ((bad)) && printf ', REJECTED %d unverified' "$bad")$( (( acked )) && printf ', %d ack(s) for mail you sent' "$acked")"
+    # The watcher runs a fetch with errexit off, so a failed acks pass is asked
+    # about here: it must not move the marks past acks that were never claimed.
+    local acked
+    if acked="$(ack_claim)"; then fetch_commit
+    else
+        acked=0; rm -f "$FETCH_PENDING"
+        warn "the acks could not be claimed -- the next fetch asks the relays for the same span again"
+    fi
+    say "claimed $n new, skipped $dup already held$( ((bad)) && printf ', REJECTED %d unverified' "$bad")$( (( acked )) && printf ', %d ack(s) for mail you sent' "$acked")$( (( FETCH_FULL )) && printf ', full read')"
 }
 
 list_line() { # <archived file> -> one line: state, short id, who, [type], subject

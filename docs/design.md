@@ -57,8 +57,9 @@ everything is bounded; the cost of a silently dropped message is a message.
 
 A Maildir, in the avatar's repository, git-tracked. Status is the folder and the
 Maildir flags; dedupe is by event id, which is in every filename. There is no index
-to rebuild, no state directory, and nothing that can disagree with the messages
-themselves.
+to rebuild and nothing that can disagree with the messages themselves. The one
+thing kept beside them, `mail/.fetch`, is a cache of when each relay was last
+read, so that a fetch asks only for newer events; deleting it costs one full read.
 
 Delivery is write-to-`tmp/` then rename — atomic, no locking, and safe with the
 agent and git reading the same directory.
