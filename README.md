@@ -84,7 +84,8 @@ nothing. Delete the Maildir and the relay still has every message.
 **One cache beside it.** A relay keeps everything, so a fetch that asked for
 everything downloaded the whole history every time. `mail/.fetch/marks` remembers
 when each relay was last read, per kind (mail, acks), and a fetch asks only for
-events newer than that, less an hour for clocks that disagree. Everything is read
+events newer than that, less a day for clocks that disagree and events that
+reached a relay late. Everything is read
 again on `mailbox fetch --full`, once a day, when a relay has no mark, and when
 `registry.json` changes (mail from a sender who was unknown then is still on the
 relay). It is a cache, not a record: delete `mail/.fetch` and the next fetch reads

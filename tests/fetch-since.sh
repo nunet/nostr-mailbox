@@ -2,9 +2,10 @@
 # tests/fetch-since.sh -- a fetch asks each relay only for what is newer than its
 # last good read of it, and reads everything when it has to.
 #
-# Relay-free: nak_relay is replaced after sourcing and returns no events, so the
-# arguments of each call ARE the observation. One line per call in $work/calls:
-# "<kind> <url> <since or ->".
+# Relay-free: nak_relay is replaced after sourcing, so the arguments of each call
+# ARE the observation. One line per call in $work/calls: "<kind> <url> <since or
+# ->". It returns no events, except what a case puts in $work/feed.<kind>.<relay
+# name>, which that relay then serves on every read.
 #
 # Run: tests/fetch-since.sh   (exits non-zero if any case fails)
 set -euo pipefail
@@ -43,9 +44,13 @@ nak_relay() { # req -k <kind> --tag p=<key> [--since <epoch>] <url>
     [[ "$*" == *" --since "* ]] && since="$(sed 's/.* --since \([0-9]*\) .*/\1/' <<<"$*")"
     echo "$kind $url $since" >> "$work/calls"
     [[ " $DOWN " != *" $url "* ]] || return 3
+    local name=public; [[ "$url" == *local* ]] && name=local
+    [[ ! -f "$work/feed.$kind.$name" ]] || cat "$work/feed.$kind.$name"
 }
+nak_verify() { local e; e="$(cat)"; [[ "$e" != *'"sig":"bad"'* ]]; }   # a signature is "bad" or fine
+nak_ack() { printf '%s %s\n' "$1" "$3" >> "$work/acked"; echo '{}'; }
 marks="$work/mail/.fetch/marks"
-fetch() { : > "$work/calls"; out="$( cmd_fetch "$@" 2>&1 )"; }      # in a subshell, as the watcher runs it
+fetch() { : > "$work/calls"; rc=0; out="$( cmd_fetch "$@" 2>&1 )" || rc=$?; }   # in a subshell, errexit off, as the watcher runs it
 sinces() { cut -d' ' -f3 "$work/calls" | sort -u | tr '\n' ' ' | sed 's/ $//'; }
 set_marks() { # <epoch> -- every kind and relay last read then
     printf '%s\t%s\t%s\n' 3838 ws://local:1 "$1" 3838 wss://public:1 "$1" 7 ws://local:1 "$1" 7 wss://public:1 "$1" > "$marks"
@@ -84,7 +89,7 @@ set_marks 1000000
 ( held_load() { exit 9; }; cmd_fetch ) >/dev/null 2>&1 || true
 is 1000000 "$(mark 3838 ws://local:1)" "a fetch that died before the end moves no mark"
 ( ack_claim() { return 9; }; cmd_fetch ) >/dev/null 2>&1 || true
-is 1000000 "$(mark 7 ws://local:1)" "nor does one whose acks could not be claimed"
+is "1000000 1000000" "$(mark 3838 ws://local:1) $(mark 7 ws://local:1)" "nor does one whose acks could not be claimed"
 
 # ── when everything is read again ────────────────────────────────────────────
 set_marks 1000000
@@ -118,6 +123,91 @@ is "-" "$(sinces)" "marks deleted: everything is read again, nothing breaks"
 
 rc=0; ( cmd_fetch --everything ) >/dev/null 2>&1 || rc=$?
 is 1 "$rc" "an unknown argument is refused"
+
+# ── the marks are per kind, and the daily full read stays daily ──────────────
+printf '%s\t%s\t%s\n' 3838 ws://local:1 1000000 3838 wss://public:1 1000000 7 ws://local:1 2000000 7 wss://public:1 2000000 > "$marks"
+fetch
+is "3838 $((1000000 - FETCH_OVERLAP)) 7 $((2000000 - FETCH_OVERLAP))" "$(cut -d' ' -f1,3 "$work/calls" | sort -u | tr '\n' ' ' | sed 's/ $//')" \
+    "each kind is asked since its own mark"
+
+set_marks 1000000; touch -d '2 hours ago' "$work/mail/.fetch/full"; was="$(stat -c %Y "$work/mail/.fetch/full")"
+fetch
+is "$was" "$(stat -c %Y "$work/mail/.fetch/full")" "a since-fetch leaves the time of the last full read alone"
+
+is '*' "$(cat "$work/mail/.fetch/.gitignore")" ".fetch ignores itself in a tracked Maildir"
+
+# A registry that changes while a full read runs was not read with: read again.
+set_marks 1000000
+( ack_claim() { jq '. + {"late": {"npub": "npub1late", "pubkey_hex": "00"}}' "$work/registry.json" > "$work/r.tmp" \
+                    && mv "$work/r.tmp" "$work/registry.json"; printf 0; }; cmd_fetch --full ) >/dev/null 2>&1
+fetch
+is "-" "$(sinces)" "registry.json changed during a full read: the next fetch reads everything"
+
+# ── events: claimed once, and only when they reached the disk ────────────────
+# Mail comes from a second avatar (nobody sends itself a receipt); the acks are
+# the tester's own, about a message it sent to itself.
+O_SEC="$(nak key generate)"; O="$(printf %s "$O_SEC" | nak key public)"
+jq --arg k "$O" '. + {"other": {"npub": "npub1other", "pubkey_hex": $k}}' "$work/registry.json" > "$work/r.tmp" \
+    && mv "$work/r.tmp" "$work/registry.json"
+msg() { # <id> [ack] -> a message event as a relay serves it
+    local tags='[["p",$p],["encrypted","nip44"]]'
+    [[ "${2:-}" == ack ]] && tags='[["p",$p],["encrypted","nip44"],["ack","request"]]'
+    jq -nc --arg a "$O" --arg p "$A" --arg c "$CT" --arg i "$1" \
+        "{id: \$i, created_at: 1788400000, kind: 3838, sig: \"sig\", pubkey: \$a, content: \$c, tags: $tags}"
+}
+ackev() { # <id> <message-id> [sig] -> an ack event from the tester about that message
+    jq -nc --arg p "$A" --arg i "$1" --arg e "$2" --arg s "${3:-sig}" \
+        '{id: $i, created_at: 1788400100, kind: 7, sig: $s, pubkey: $p, content: "+",
+          tags: [["e",$e],["p",$p],["k","3838"],["ack","delivered"]]}'
+}
+CT="$( NOSTR_SECRET_KEY="$O_SEC" MY_HEX="$O"; seal "$A" "a subject" "a body" )"
+acked() { cat "$work/acked" 2>/dev/null || true; }
+in_new() { find "$work/mail/new" -type f -name "*.$1.*" | wc -l | tr -d ' '; }
+ack_files() { find "$work/mail/.Acks/cur" -type f -name "*.$1.*" | wc -l | tr -d ' '; }
+no_feed() { rm -f "$work"/feed.*; : > "$work/acked"; }
+
+# The same message on both relays is one message; fetched again, it is held.
+no_feed; msg m-both ack > "$work/feed.3838.local"; cp "$work/feed.3838.local" "$work/feed.3838.public"
+fetch
+[[ "$out" == *"claimed 1 new, skipped 1 already held"* ]] && is 1 1 "one id on both relays is claimed once" || is 1 0 "one id on both relays is claimed once: $out"
+is "1 m-both delivered" "$(in_new m-both) $(acked)" "delivered once and acked once"
+fetch
+[[ "$out" == *"claimed 0 new, skipped 2 already held"* ]] && is 1 1 "a held message is skipped by the next fetch" || is 1 0 "a held message is skipped by the next fetch: $out"
+is "1 m-both delivered" "$(in_new m-both) $(acked)" "not delivered again, not acked again"
+
+# Mail that could not be written is not claimed, not acked, and asked for again.
+no_feed; msg m-late ack > "$work/feed.3838.local"
+set_marks 1000000; chmod a-w "$work/mail/new"
+fetch
+chmod u+w "$work/mail/new"
+is "1 0 " "$rc $(in_new m-late) $(acked)" "a delivery that failed: the fetch fails, nothing claimed, no ack"
+[[ "$out" == *"claimed 0 new"*"a write FAILED"* ]] && is 1 1 "and the last line says so" || is 1 0 "and the last line says so: $out"
+is "1000000 1000000" "$(mark 3838 ws://local:1) $(mark 7 wss://public:1)" "and no mark moves"
+fetch
+is "0 1 m-late delivered" "$rc $(in_new m-late) $(acked)" "the next fetch claims it, though the failed one left a file in tmp/"
+[[ "$(mark 3838 ws://local:1)" -gt 1000000 ]] && is 1 1 "and then the marks move" || is 1 0 "and then the marks move"
+
+# Acks. The message they are about: one this avatar sent to itself.
+printf 'To: tester <npub1tester>\nSubject: s\n\nb\n' > "$work/mail/.Sent/cur/1788400000.sent-one.tester"
+
+no_feed; ackev ak-both sent-one > "$work/feed.7.local"; cp "$work/feed.7.local" "$work/feed.7.public"
+fetch
+[[ "$out" == *", 1 ack(s) for mail you sent"* ]] && is 1 1 "one ack on both relays is claimed once" || is 1 0 "one ack on both relays is claimed once: $out"
+
+# A relay's bad copy of an ack must not hide the good copy another relay holds.
+no_feed; ackev ak-bad sent-one bad > "$work/feed.7.local"; ackev ak-bad sent-one > "$work/feed.7.public"
+fetch
+is 1 "$(ack_files ak-bad)" "an ack that fails to verify from one relay is claimed from the other"
+
+no_feed; ackev ak-late sent-one > "$work/feed.7.public"
+set_marks 1000000; chmod a-w "$work/mail/.Acks/cur"
+fetch
+chmod u+w "$work/mail/.Acks/cur"
+is "1 0" "$rc $(ack_files ak-late)" "an ack that could not be written: the fetch fails, the ack is not held"
+is "1000000 1000000" "$(mark 3838 ws://local:1) $(mark 7 wss://public:1)" "and no mark moves, for mail or for acks"
+fetch
+is "0 1" "$rc $(ack_files ak-late)" "the next fetch claims it"
+no_feed
 
 # ── outside a fetch, a read is a full read ───────────────────────────────────
 set_marks 1000000; : > "$work/calls"; nak_fetch >/dev/null

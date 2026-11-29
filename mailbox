@@ -284,8 +284,10 @@ nak_ack() { # <message-id> <message-author-hex> <delivered|read>
 # when it last read that relay, and asks only for events newer than that. Per
 # relay, because one that was down still holds older mail than the others. The
 # mark is this machine's clock when the fetch began and an event's time is its
-# sender's clock, so the question reaches FETCH_OVERLAP further back; what that
-# returns twice is skipped by id, as always.
+# sender's clock, so the question reaches FETCH_OVERLAP further back: a day, the
+# span between two full reads. What that returns twice is skipped by id, as
+# always, so the overlap costs one day's events and covers a sender whose clock
+# is slow and an event that reached a relay late.
 #
 # Everything is read, with no since, when: `fetch --full` asks; that kind and relay
 # have no mark; the last full read is older than FETCH_FULL_EVERY; or registry.json
@@ -293,10 +295,11 @@ nak_ack() { # <message-id> <message-author-hex> <delivered|read>
 # and older than any mark. A full read also drops the old marks, so a relay it
 # could not reach is read in full the next time.
 FETCH="$MAILBOX_ROOT/.fetch"
-FETCH_OVERLAP=3600
+FETCH_OVERLAP=86400
 FETCH_FULL_EVERY=86400
 FETCH_FULL=1        # outside cmd_fetch a read is a full read
-FETCH_AT=""         # set by fetch_begin, with FETCH_PENDING
+FETCH_AT=""         # set by fetch_begin, with FETCH_PENDING and FETCH_REG
+FETCH_REG=""        # registry.json's cksum when the fetch began: what a full read stamps
 FETCH_PENDING=""    # "<kind> <url> <epoch>" per relay read without error, tab-separated
 
 mark_of() { # <kind> <url> -> the epoch of its last good read, or nothing
@@ -305,28 +308,33 @@ mark_of() { # <kind> <url> -> the epoch of its last good read, or nothing
 }
 
 fetch_begin() { # <1 if a full read was asked for>
-    mkdir -p "$FETCH"
+    mkdir -p "$FETCH"; printf '*\n' > "$FETCH/.gitignore"    # a cache: never in a tracked Maildir's status
     FETCH_AT="$(date +%s)"; FETCH_FULL="$1"
+    FETCH_REG="$(cksum < "$MAILBOX_REGISTRY")"
     FETCH_PENDING="$(mktemp "${TMPDIR:-/tmp}/mailbox-marks.XXXXXX")"
-    if [[ ! -f "$FETCH/full" || "$(cat "$FETCH/full")" != "$(cksum < "$MAILBOX_REGISTRY")" ]]; then
+    if [[ ! -f "$FETCH/full" || "$(cat "$FETCH/full")" != "$FETCH_REG" ]]; then
         FETCH_FULL=1
     elif (( FETCH_AT - $(stat -c %Y "$FETCH/full") >= FETCH_FULL_EVERY )); then
         FETCH_FULL=1
     fi
 }
 
-# Only after both loops: a mark says "everything this relay held by then is on
-# disk", and a fetch that died before claiming it must not have said so.
+# Only after both loops, and only when every write in them worked: a mark says
+# "everything this relay held by then is on disk", and a fetch that died or could
+# not write must not have said so. The temporary name is this fetch's own, since
+# two fetches can end at once. A full read stamps the registry it began with: one
+# that changed meanwhile is read again.
 fetch_commit() {
+    local tmp; tmp="$(mktemp "$FETCH/marks.XXXXXX")"
     if (( FETCH_FULL )); then
-        cp "$FETCH_PENDING" "$FETCH/marks.tmp"
+        cat "$FETCH_PENDING" > "$tmp"
     else
         [[ -f "$FETCH/marks" ]] || : > "$FETCH/marks"
         awk -F'\t' '{ m[$1 FS $2] = $3 } END { for (k in m) print k FS m[k] }' \
-            "$FETCH/marks" "$FETCH_PENDING" > "$FETCH/marks.tmp"
+            "$FETCH/marks" "$FETCH_PENDING" > "$tmp"
     fi
-    mv "$FETCH/marks.tmp" "$FETCH/marks"
-    if (( FETCH_FULL )); then cksum < "$MAILBOX_REGISTRY" > "$FETCH/full"; fi
+    mv "$tmp" "$FETCH/marks"
+    if (( FETCH_FULL )); then printf '%s\n' "$FETCH_REG" > "$FETCH/full"; fi
     rm -f "$FETCH_PENDING"
 }
 
@@ -495,13 +503,15 @@ md_has() { find "$MAILBOX_ROOT" -type f -name "*.$1.*" -print -quit 2>/dev/null 
 # The same question for a whole fetch: the archive listed ONCE, as a set of the
 # ids it names (the second dot-field of every filename, mail and ack alike). A
 # fetch asks it once per event the relays return; one `find` per event made the
-# cost of a fetch grow with the square of the history.
+# cost of a fetch grow with the square of the history. Only where a claimed event
+# ends up: a file a failed rename left in tmp/ is not held mail.
 declare -A HELD=()
 held_load() {
     local id; HELD=()
     while IFS= read -r id; do
         [[ -z "$id" ]] || HELD[$id]=1
-    done < <(find "$MAILBOX_ROOT" -type f -printf '%f\n' 2>/dev/null | cut -s -d. -f2)
+    done < <(find "$INBOX/new" "$INBOX/cur" "$SENT/cur" "$ACKS/cur" -maxdepth 1 -type f -printf '%f\n' 2>/dev/null \
+             | cut -s -d. -f2)
 }
 held() { [[ -n "${HELD[$1]:-}" ]]; }   # <event-id>
 
@@ -521,9 +531,8 @@ md_name() { printf '%s.%s.%s' "$2" "$1" "$MAILBOX_AVATAR"; }   # <event-id> <cre
 md_deliver() { # <folder> <event-id> <created_at> <flags> <new|cur> ; message on stdin
     local folder="$1" name; name="$(md_name "$2" "$3")"
     [[ -n "$4" ]] && name="$name:2,$4"
-    cat > "$folder/tmp/$name"
-    mv "$folder/tmp/$name" "$folder/${5:-new}/$name"
-    printf '%s\n' "$folder/${5:-new}/$name"
+    cat > "$folder/tmp/$name" && mv "$folder/tmp/$name" "$folder/${5:-new}/$name" \
+        && printf '%s\n' "$folder/${5:-new}/$name"
 }
 
 # An id or the start of one; a prefix that names two messages names none. Matched
@@ -593,14 +602,14 @@ ack_state() { # <message-id> -> "" | delivered | read
 # avatar the message was actually ADDRESSED to. Without that check any registry
 # member could tick someone else's message, and a false "delivered" is worse
 # than none -- it is the sender believing a message landed when it did not.
-ack_claim() { # -> count on stdout
-    local ev id msg state author who sent_to f n=0
+ack_claim() { # -> count on stdout; fails if an ack could not be written
+    local ev id msg state author who sent_to f n=0 failed=0
     held_load                                           # after the mail loop: it sees what that claimed
     while IFS=$'\t' read -r id ev; do
         [[ -n "$ev" ]] || continue
         held "$id" && continue
-        HELD[$id]=1                                     # a second relay's copy is the same ack
         printf '%s' "$ev" | nak_verify || continue
+        HELD[$id]=1                                     # verified: a second relay's copy is the same ack
         author="$(jq -r '.pubkey' <<<"$ev")"
         who="$(reg_name "$author")"; [[ -n "$who" ]] || continue
         msg="$(jq -r '(.tags[] | select(.[0]=="e") | .[1]) // ""' <<<"$ev" | head -1)"
@@ -610,11 +619,15 @@ ack_claim() { # -> count on stdout
         [[ -n "$f" ]] || continue                       # not a message we sent
         sent_to="$(hdr "$f" To | cut -d' ' -f1)"
         [[ "$sent_to" == "$who" ]] || continue          # not from the addressee
-        printf '%s' "$ev" > "$ACKS/tmp/x.$$"
-        mv "$ACKS/tmp/x.$$" "$ACKS/cur/$(jq -r '.created_at' <<<"$ev").$id.ack-$msg-$state.$MAILBOX_AVATAR"
+        # Asked, because the caller runs this inside $( ), where errexit is off.
+        if ! { printf '%s' "$ev" > "$ACKS/tmp/x.$$" \
+               && mv "$ACKS/tmp/x.$$" "$ACKS/cur/$(jq -r '.created_at' <<<"$ev").$id.ack-$msg-$state.$MAILBOX_AVATAR"; }; then
+            failed=1; continue
+        fi
         n=$((n+1))
     done < <(nak_fetch_acks | with_ids)
     printf '%s' "$n"
+    return "$failed"
 }
 
 # ─────────────────────────────────────────────────────── envelope ─────────────
@@ -804,7 +817,7 @@ cmd_fetch() {
         die "fetch failed: could not read the events the relays returned -- nothing was claimed and the maildir is unchanged"
     fi
 
-    local n=0 dup=0 bad=0 ev id created opened
+    local n=0 dup=0 bad=0 failed=0 ev id created opened
     reject() { bad=$((bad+1)); printf '  REJECTED %s: %s\n' "${id:0:8}" "$1" >&2; }
     held_load
     while IFS=$'\t' read -r id ev; do
@@ -819,7 +832,11 @@ cmd_fetch() {
         if [[ -z "$(reg_name "$(jq -r '.pubkey' <<<"$ev")")" ]]; then reject "sender is not in the registry"; continue; fi
         if ! opened="$(printf '%s' "$ev" | open_event)"; then reject "cannot decrypt"; continue; fi
         created=$(jq -r '.created_at' <<<"$ev")
-        printf '%s' "$opened" | render | md_deliver "$INBOX" "$id" "$created" "" new >/dev/null
+        # Asked, not left to errexit: the watcher runs a fetch with errexit off, and
+        # mail that did not reach the disk is not claimed, not acked and not held.
+        if ! printf '%s' "$opened" | render | md_deliver "$INBOX" "$id" "$created" "" new >/dev/null; then
+            failed=1; warn "could not write ${id:0:8} into the maildir -- it stays on the relay"; continue
+        fi
         HELD[$id]=1; n=$((n+1))
         # Delivered, meaning: it is on this avatar's disk. Acked after the archive
         # write, never before -- a receipt for a message we then failed to keep
@@ -827,15 +844,14 @@ cmd_fetch() {
         printf '%s' "$ev" | ack_requested && ack_publish "$id" "$(jq -r '.pubkey' <<<"$ev")" delivered
     done < "$raw.ids"
     rm -f "$raw" "$raw.ids"
-    # The watcher runs a fetch with errexit off, so a failed acks pass is asked
-    # about here: it must not move the marks past acks that were never claimed.
+    # The marks move only when every write of both loops worked: after a failed
+    # one the next fetch has to be given the same span again, by hand or not.
     local acked
-    if acked="$(ack_claim)"; then fetch_commit
-    else
-        acked=0; rm -f "$FETCH_PENDING"
-        warn "the acks could not be claimed -- the next fetch asks the relays for the same span again"
-    fi
-    say "claimed $n new, skipped $dup already held$( ((bad)) && printf ', REJECTED %d unverified' "$bad")$( (( acked )) && printf ', %d ack(s) for mail you sent' "$acked")$( (( FETCH_FULL )) && printf ', full read')"
+    acked="$(ack_claim)" || failed=1
+    acked="${acked:-0}"
+    if (( failed )); then rm -f "$FETCH_PENDING"; else fetch_commit; fi
+    say "claimed $n new, skipped $dup already held$( ((bad)) && printf ', REJECTED %d unverified' "$bad")$( (( acked )) && printf ', %d ack(s) for mail you sent' "$acked")$( (( FETCH_FULL )) && printf ', full read')$( (( failed )) && printf ', a write FAILED: no mark moved, the next fetch asks for the same span again')"
+    return "$failed"
 }
 
 list_line() { # <archived file> -> one line: state, short id, who, [type], subject
