@@ -428,6 +428,25 @@ md_init() { mkdir -p "$INBOX"/{tmp,new,cur} "$SENT"/{tmp,new,cur} "$ACKS"/{tmp,c
 # index; there is nothing else to consult.
 md_has() { find "$MAILBOX_ROOT" -type f -name "*.$1.*" -print -quit 2>/dev/null | grep -q .; }
 
+# The same question for a whole fetch: the archive listed ONCE, as a set of the
+# ids it names (the second dot-field of every filename, mail and ack alike). A
+# fetch asks it once per event the relays return; one `find` per event made the
+# cost of a fetch grow with the square of the history.
+declare -A HELD=()
+held_load() {
+    local id; HELD=()
+    while IFS= read -r id; do
+        [[ -z "$id" ]] || HELD[$id]=1
+    done < <(find "$MAILBOX_ROOT" -type f -printf '%f\n' 2>/dev/null | cut -s -d. -f2)
+}
+held() { [[ -n "${HELD[$1]:-}" ]]; }   # <event-id>
+
+# Events on stdin, one per line -> "<id><TAB><the line as it came>", in one jq for
+# the whole batch. A line that is not an event with an id is dropped, as before.
+with_ids() {
+    jq -Rr '. as $l | (try (fromjson | .id | strings | select(length > 0)) catch empty) as $id | "\($id)\t\($l)"'
+}
+
 # Maildir requires the filename to be unique and forbids readers from parsing it.
 # The event id makes it unique for free AND makes dedupe a directory listing.
 md_name() { printf '%s.%s.%s' "$2" "$1" "$MAILBOX_AVATAR"; }   # <event-id> <created_at>
@@ -512,10 +531,11 @@ ack_state() { # <message-id> -> "" | delivered | read
 # than none -- it is the sender believing a message landed when it did not.
 ack_claim() { # -> count on stdout
     local ev id msg state author who sent_to f n=0
-    while IFS= read -r ev; do
+    held_load                                           # after the mail loop: it sees what that claimed
+    while IFS=$'\t' read -r id ev; do
         [[ -n "$ev" ]] || continue
-        id="$(jq -r '.id // empty' <<<"$ev")"; [[ -n "$id" ]] || continue
-        md_has "$id" && continue
+        held "$id" && continue
+        HELD[$id]=1                                     # a second relay's copy is the same ack
         printf '%s' "$ev" | nak_verify || continue
         author="$(jq -r '.pubkey' <<<"$ev")"
         who="$(reg_name "$author")"; [[ -n "$who" ]] || continue
@@ -529,7 +549,7 @@ ack_claim() { # -> count on stdout
         printf '%s' "$ev" > "$ACKS/tmp/x.$$"
         mv "$ACKS/tmp/x.$$" "$ACKS/cur/$(jq -r '.created_at' <<<"$ev").$id.ack-$msg-$state.$MAILBOX_AVATAR"
         n=$((n+1))
-    done < <(nak_fetch_acks)
+    done < <(nak_fetch_acks | with_ids)
     printf '%s' "$n"
 }
 
@@ -707,12 +727,18 @@ cmd_fetch() {
         die_rc "$RC_REFUSED" "fetch failed: no relay could be read -- nothing was claimed and the maildir is unchanged"
     fi
 
+    # One jq names every event's id; through a file for the same reason as above.
+    if ! with_ids < "$raw" > "$raw.ids"; then
+        rm -f "$raw" "$raw.ids"
+        die "fetch failed: could not read the events the relays returned -- nothing was claimed and the maildir is unchanged"
+    fi
+
     local n=0 dup=0 bad=0 ev id created opened
     reject() { bad=$((bad+1)); printf '  REJECTED %s: %s\n' "${id:0:8}" "$1" >&2; }
-    while IFS= read -r ev; do
+    held_load
+    while IFS=$'\t' read -r id ev; do
         [[ -n "$ev" ]] || continue
-        id=$(jq -r '.id // empty' <<<"$ev"); [[ -n "$id" ]] || continue
-        if md_has "$id"; then dup=$((dup+1)); continue; fi
+        if held "$id"; then dup=$((dup+1)); continue; fi
         # Fail closed, three times. An event that does not verify is not archived --
         # the relay's allowlist is not a substitute for checking the signature
         # ourselves. A valid signature only proves SOME key signed it, so the key
@@ -723,13 +749,13 @@ cmd_fetch() {
         if ! opened="$(printf '%s' "$ev" | open_event)"; then reject "cannot decrypt"; continue; fi
         created=$(jq -r '.created_at' <<<"$ev")
         printf '%s' "$opened" | render | md_deliver "$INBOX" "$id" "$created" "" new >/dev/null
-        n=$((n+1))
+        HELD[$id]=1; n=$((n+1))
         # Delivered, meaning: it is on this avatar's disk. Acked after the archive
         # write, never before -- a receipt for a message we then failed to keep
         # would be a lie, and the order is the only thing that guarantees it.
         printf '%s' "$ev" | ack_requested && ack_publish "$id" "$(jq -r '.pubkey' <<<"$ev")" delivered
-    done < "$raw"
-    rm -f "$raw"
+    done < "$raw.ids"
+    rm -f "$raw" "$raw.ids"
     local acked; acked="$(ack_claim)"
     say "claimed $n new, skipped $dup already held$( ((bad)) && printf ', REJECTED %d unverified' "$bad")$( (( acked )) && printf ', %d ack(s) for mail you sent' "$acked")"
 }
