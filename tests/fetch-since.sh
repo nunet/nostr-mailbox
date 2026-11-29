@@ -174,6 +174,11 @@ is "1 m-both delivered" "$(in_new m-both) $(acked)" "delivered once and acked on
 fetch
 [[ "$out" == *"claimed 0 new, skipped 2 already held"* ]] && is 1 1 "a held message is skipped by the next fetch" || is 1 0 "a held message is skipped by the next fetch: $out"
 is "1 m-both delivered" "$(in_new m-both) $(acked)" "not delivered again, not acked again"
+# Read mail sits in cur/, and is held there too: inside the overlap the relay sends it with every fetch.
+mkdir -p "$work/mail/cur"; for f in "$work/mail/new"/*.m-both.*; do mv "$f" "$work/mail/cur/${f##*/}:2,S"; done   # as `mailbox read` leaves it
+fetch
+[[ "$out" == *"claimed 0 new, skipped 2 already held"* ]] && is 1 1 "a message moved to cur/ is still held" || is 1 0 "a message moved to cur/ is still held: $out"
+is "0 m-both delivered" "$(in_new m-both) $(acked)" "not delivered into new/ again, not acked again"
 
 # Mail that could not be written is not claimed, not acked, and asked for again.
 no_feed; msg m-late ack > "$work/feed.3838.local"
