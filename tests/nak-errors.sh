@@ -110,6 +110,14 @@ has "ack, first times out: it says so" "ws://local:1: did not answer within ${MA
 has "ack, first times out: the second's reason" "wss://public:1: $R2" "$err"
 hasnt "ack, first times out: nak_relay's own line not folded in" "relay ws://local:1 did not answer" "$err"
 
+# A failed signing never reaches publish_to: the previous ack's reason must not show.
+# Same shell (2>file, not a pipe), so PUBLISH_WHY still holds the ack above.
+nak_sign_saved="$(declare -f nak_sign)"; nak_sign() { return 1; }
+ack_publish "$(printf 'c%.0s' $(seq 64))" "$B" delivered 2>"$work/err"; err="$(cat "$work/err")"
+grep -q 'the receipt is not$' <<<"$err" && ok "ack, signing fails: no stale reason from the last ack" \
+    || fail "ack, signing fails: $(cat -v <<<"$err")"
+eval "$nak_sign_saved"; unset nak_sign_saved
+
 RCS=([ws://local:1]=1 [wss://public:1]=0)
 publish_to other '{}' >/dev/null 2>&1
 [[ -z "${PUBLISH_WHY-}" ]] && ok "send: a success leaves PUBLISH_WHY empty" || fail "PUBLISH_WHY: $PUBLISH_WHY"
