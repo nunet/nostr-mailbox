@@ -91,6 +91,7 @@ NIP44_MAX=65535   # NIP-44 plaintext limit, in bytes; nak does not enforce it
 KIND_PROBE=23838
 
 RC_TIMEOUT=3; RC_REFUSED=4; RC_NO_MAIL=5; RC_LOCKED=6
+PUBLISH_WHY=""   # set by publish_to: why it failed, per relay
 
 : "${AVATAR_ROOT:=/project}"
 
@@ -220,6 +221,23 @@ nak_sign_message() { # <ciphertext> <to-hex> [<reply-to-id>] [ack] -> signed eve
 
 nak_put() { printf '%s' "$1" | nak_relay event "$2" >/dev/null; }   # <signed-event> <relay-url>
 
+# Why a write failed, as nak said it: callers capture nak's stderr rather than
+# throw it away, so a refusal shows the relay's own reason ("auth-required: ...",
+# "blocked: ..."). The text comes from the relay, so it is made one plain line:
+# escape sequences and control characters out, blanks squeezed, 300 chars at most.
+# Whole sequences go -- OSC (titles, hyperlinks), CSI (private ones too), then any
+# other ESC + final byte -- so none leaves debris; a stray control byte becomes a
+# blank. Bytes, not characters: non-ASCII text becomes blanks too. Relay reasons
+# are ASCII in practice.
+nak_why() { # <captured stderr> -> ": <reason>" or nothing
+    local s
+    s="$(printf '%s' "$1" \
+        | LC_ALL=C sed -E $'s/\033\\][^\a\033]*(\a|\033\\\\)//g; s/\033\\[[0-?]*[ -/]*[@-~]//g; s/\033[ -/]*[0-~]//g' \
+        | LC_ALL=C tr -c '[:print:]' ' ' | tr -s ' ' | sed 's/^ //; s/ $//')"
+    [[ -n "$s" ]] && printf ': %s' "${s:0:300}"
+    return 0
+}
+
 # Which of our relays a contact reads, in OUR order. A contact whose entry names no
 # relays is taken to read them all; the override is one relay for everything.
 routes_to() { # <registry-name> -> relay URLs, one per line
@@ -237,14 +255,24 @@ routes_to() { # <registry-name> -> relay URLs, one per line
 publish_to() { # <registry-name> <signed-event> -> the URL that took it
     # rc: RC_TIMEOUT if every relay timed out, RC_REFUSED if any refused or was
     # unreachable, 1 if none of ours is one the contact reads.
-    local urls url rc out="$RC_TIMEOUT"
+    # PUBLISH_WHY: on failure, each relay's "<url>: <reason>", "; "-joined, for a
+    # caller that prints one summary line of its own (ack_publish) -- readable only
+    # when publish_to was not run in a $( ) subshell.
+    local urls url rc err out="$RC_TIMEOUT"
+    PUBLISH_WHY=""
     urls="$(routes_to "$1")"
-    [[ -n "$urls" ]] || { warn "none of our relays is one $1 reads (registry.json \"relays\")"; return 1; }
+    [[ -n "$urls" ]] || { PUBLISH_WHY="none of our relays is one $1 reads"
+        warn "none of our relays is one $1 reads (registry.json \"relays\")"; return 1; }
     while IFS= read -r url; do
-        rc=0; nak_put "$2" "$url" 2>/dev/null || rc=$?
-        (( rc == 0 )) && { printf '%s\n' "$url"; return 0; }
-        if (( rc == 124 )); then warn "relay $url did not answer within ${MAILBOX_RELAY_TIMEOUT}s"
-        else warn "relay $url refused it or could not be reached (nak exit $rc)"; out="$RC_REFUSED"; fi
+        rc=0; err="$(nak_put "$2" "$url" 2>&1)" || rc=$?
+        (( rc == 0 )) && { PUBLISH_WHY=""; printf '%s\n' "$url"; return 0; }
+        if (( rc == 124 )); then
+            warn "relay $url did not answer within ${MAILBOX_RELAY_TIMEOUT}s"
+            PUBLISH_WHY+="${PUBLISH_WHY:+; }$url: did not answer within ${MAILBOX_RELAY_TIMEOUT}s"
+        else
+            warn "relay $url refused it or could not be reached (nak exit $rc)$(nak_why "$err")"
+            PUBLISH_WHY+="${PUBLISH_WHY:+; }$url$(nak_why "$err")"; out="$RC_REFUSED"
+        fi
     done <<<"$urls"
     return "$out"
 }
@@ -252,9 +280,14 @@ publish_to() { # <registry-name> <signed-event> -> the URL that took it
 # A deletion goes to every relay, since we do not record which one took the
 # message. Its caller then asks every relay (nak_get) whether it still serves it.
 nak_delete() { # <event-id>
-    local ev url ok=0
+    local ev url rc err ok=0
     ev="$(nak_sign -k "$KIND_DELETION" --tag "e=$1" --tag "k=$KIND_MESSAGE" -c "unsent by $MAILBOX_AVATAR")" || return 1
-    for url in "${RELAY_URLS[@]}"; do nak_put "$ev" "$url" 2>/dev/null && ok=1; done
+    for url in "${RELAY_URLS[@]}"; do
+        rc=0; err="$(nak_put "$ev" "$url" 2>&1)" || rc=$?
+        if (( rc == 0 )); then ok=1
+        elif (( rc == 124 )); then warn "relay $url did not answer the deletion within ${MAILBOX_RELAY_TIMEOUT}s"
+        else warn "relay $url refused the deletion or could not be reached (nak exit $rc)$(nak_why "$err")"; fi
+    done
     (( ok ))
 }
 
@@ -581,9 +614,12 @@ ack_requested() { # event JSON on stdin
 
 ack_publish() { # <message-id> <message-author-hex> <delivered|read>
     [[ "$2" == "$MY_HEX" ]] && return 0        # no receipts to ourselves
+    # One summary line, quiet per relay as before; each relay's reason rides along
+    # from publish_to's PUBLISH_WHY (cleared first: a failed signing never reaches it).
+    PUBLISH_WHY=""
     if ! nak_ack "$1" "$2" "$3" >/dev/null 2>&1; then
-        printf '\033[1;31mmailbox:\033[0m could not publish the %s ack for %s -- the mail is fine, the receipt is not\n' \
-            "$3" "${1:0:8}" >&2
+        printf '\033[1;31mmailbox:\033[0m could not publish the %s ack for %s -- the mail is fine, the receipt is not%s\n' \
+            "$3" "${1:0:8}" "${PUBLISH_WHY:+: $PUBLISH_WHY}" >&2
     fi
     return 0
 }
@@ -768,14 +804,14 @@ cmd_doctor() {
     # stall every publish -- so doctor proves a write too. The probe is ephemeral:
     # acknowledged, never stored, so it leaves no mail behind.
     if [[ -n "${NOSTR_MAILBOX_NSEC:-}" ]] && command -v nak >/dev/null; then
-        local probe rc
+        local probe rc err
         probe="$(nak_sign -k "$KIND_PROBE" -c "mailbox doctor probe" 2>/dev/null)" || probe=""
         for i in "${!RELAY_URLS[@]}"; do
             [[ -n "$probe" ]] || { printf '  BROKEN: could not sign a probe event\n'; ok=1; break; }
-            rc=0; nak_put "$probe" "${RELAY_URLS[$i]}" 2>/dev/null || rc=$?
+            rc=0; err="$(nak_put "$probe" "${RELAY_URLS[$i]}" 2>&1)" || rc=$?
             if (( rc == 0 )); then say "publish:  ${RELAY_NAMES[$i]} took a probe"
             elif (( rc == 124 )); then printf '  NO PUBLISH: %s did not answer within %ss\n' "${RELAY_NAMES[$i]}" "$MAILBOX_RELAY_TIMEOUT"; ok=1
-            else printf '  NO PUBLISH: %s refused the probe or could not be reached (nak exit %s)\n' "${RELAY_NAMES[$i]}" "$rc"; ok=1; fi
+            else printf '  NO PUBLISH: %s refused the probe or could not be reached (nak exit %s)%s\n' "${RELAY_NAMES[$i]}" "$rc" "$(nak_why "$err")"; ok=1; fi
         done
     fi
     if team_has; then
