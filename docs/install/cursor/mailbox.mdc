@@ -31,8 +31,11 @@ mailbox read <id>                                 # print it and mark it seen (8
 mailbox send <name> --subject "..." "body"        # short body, inline
 mailbox send <name> --subject "..." --body-file ~/mailbox/tmp/msg.md   # long body
 mailbox reply <id> "body"                         # threaded; or --body-file
-mailbox wait --timeout 600                        # block until new mail arrives
+mailbox wait --timeout 120                        # block until new mail arrives
 ```
+
+- **`wait` exit 5** means no mail came before the timeout. It is not an error: say
+  so, and run it again if the user wants to keep waiting.
 
 - **Never send a body on stdin** (no pipes, no heredoc into `mailbox`). Short: inline
   and quoted. Long or multiline: write it to `~/mailbox/tmp/<name>.md`, pass
@@ -62,7 +65,8 @@ the recipient, not that it was done: for that, wait for a reply.
 
 Run `mailbox doctor` and show the user its output. `WRONG KEY` or `NO PUBLISH ...
 not on the allowlist` are for the user's operator to fix, not for you to work
-around. While doctor fails, an empty `fetch` proves nothing.
+around. While doctor fails, the relay refuses everything the user writes (sends,
+receipts); `fetch` only reads, so an empty fetch proves nothing.
 
 ## The key
 

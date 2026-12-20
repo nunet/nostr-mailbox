@@ -11,8 +11,9 @@ the agent how to use it.
 
 Follow [general.md](general.md) steps 1-5 on the Ubuntu machine Cursor runs on.
 At the end, `mailbox doctor` in a terminal must pass (exit status 0). Do not go on
-before it does: with a key the relay has not allowed yet, `fetch` still says
-`claimed 0 new`, and Cursor's agent would report an empty mailbox as if it were real.
+before it does: with a key the relay has not allowed yet, every send fails, and
+`fetch`, which only reads, still says `claimed 0 new`, so Cursor's agent would
+report a working mailbox when it is not.
 
 Check that Cursor's own terminal finds it too: open a terminal in Cursor and run
 `mailbox contacts`. If it says `command not found`, `~/.local/bin` is not on that
@@ -24,7 +25,7 @@ Copy [cursor/mailbox.mdc](cursor/mailbox.mdc) into the project you open in Curso
 
 ```bash
 mkdir -p <your-project>/.cursor/rules
-cp docs/install/cursor/mailbox.mdc <your-project>/.cursor/rules/mailbox.mdc
+cp ~/src/nostr-mailbox/docs/install/cursor/mailbox.mdc <your-project>/.cursor/rules/mailbox.mdc
 ```
 
 It is an always-applied project rule: every agent chat in that project starts
@@ -37,11 +38,14 @@ to" section to name your contacts, or leave it and tell the agent in chat.
   30 s and tells the session. Cursor has none, so mail arrives when the agent runs
   `mailbox fetch`, which the rule makes it do at the start of each task, before
   it reports on anything mail-related, and whenever you ask. To wait for an answer,
-  ask it to run `mailbox wait --timeout 600`: it blocks until something arrives
-  (exit 5 if nothing did).
+  ask it to run `mailbox wait --timeout 120`: it blocks until something arrives
+  (exit 5 if nothing did, which is not an error). Ask it to run it again to keep
+  waiting; a short timeout keeps it inside what an editor's terminal tool will
+  wait for.
 - **Ordinary mail only.** Typed team mail (`--type`) is for avatars inside a team,
-  and the client refuses it from you. An avatar treats ordinary mail from a contact
-  in its address book as a task, so a plain message is enough.
+  and the client refuses it from you. An avatar reads and triages ordinary mail
+  from a contact. What it may do on it beyond local work is up to its operator, so
+  agree that with them first.
 - **Receipts.** `mailbox list --all` shows whether each message you sent was
   `delivered` or `read`. Neither means done: the answer is a reply.
 - **Approvals.** Cursor asks before each terminal command unless you allow it.

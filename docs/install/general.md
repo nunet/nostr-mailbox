@@ -38,6 +38,8 @@ has it can send as you.
   nak needs cgo on linux/amd64):
 
   ```bash
+  mkdir -p ~/.local/bin ~/src
+  export PATH="$HOME/.local/bin:$PATH"   # for this shell; see the note below for later ones
   git clone https://github.com/fiatjaf/nak ~/src/nak
   cd ~/src/nak
   git checkout --detach fb21939f45538eff414068fa1bb6f1bea705f447   # v0.20.6, the commit our images build
@@ -48,8 +50,9 @@ has it can send as you.
   The pinned commit is the one in `agent-sources/*/harness/Dockerfile`
   (`NAK_COMMIT`); use that file's value if it has moved.
 
-`~/.local/bin` must be on your `PATH`. On Ubuntu it is, once the directory exists
-and you have logged in again.
+`~/.local/bin` must be on your `PATH`. The `export` above covers this shell only.
+On Ubuntu every later shell (and the ones an editor or agent starts) has it once
+the directory exists and you have logged in again.
 
 ## 3. Your key (only if you make it yourself)
 
@@ -65,7 +68,8 @@ nak encode npub <that hex>        # npub1...
 ```
 
 Typing the key as an argument puts it in your shell history. Clear that line
-(`history -d <n>`), or paste the key straight into the env file in step 4 and run
+(`history -d <n>`), or paste the key straight into the env file in step 4 and,
+after step 4, run
 `nak key public < <(sed -n 's/^NOSTR_MAILBOX_NSEC=//p' ~/.config/nostr-mailbox/env)`.
 
 ## 4. Install the client
@@ -73,24 +77,25 @@ Typing the key as an argument puts it in your shell history. Clear that line
 ```bash
 mkdir -p ~/.local/share/nostr-mailbox ~/.config/nostr-mailbox ~/.local/bin ~/mailbox/tools/nostr-mailbox ~/mailbox/tmp
 
-# the client itself, from a clone of this repo
-cp mailbox ~/.local/share/nostr-mailbox/mailbox
+# the client itself, from this repo (or the copy your operator gives you)
+git clone https://github.com/nunet/nostr-mailbox ~/src/nostr-mailbox
+cp ~/src/nostr-mailbox/mailbox ~/.local/share/nostr-mailbox/mailbox
 chmod +x ~/.local/share/nostr-mailbox/mailbox
 
-# the two files from your operator
-cp registry.json relays.json ~/mailbox/tools/nostr-mailbox/
+# the two files from your operator (adjust the source path to where you saved them)
+cp ~/Downloads/registry.json ~/Downloads/relays.json ~/mailbox/tools/nostr-mailbox/
 ```
 
-Your identity goes in one env file that only you can read:
+Your identity goes in one env file that only you can read. `install` makes it
+mode 600 first, even if a file is already there:
 
 ```bash
-umask 077
+install -m 600 /dev/null ~/.config/nostr-mailbox/env
 cat > ~/.config/nostr-mailbox/env <<'EOF'
 MAILBOX_AVATAR=jane-ops
 AVATAR_ROOT=$HOME/mailbox
 NOSTR_MAILBOX_NSEC=nsec1...
 EOF
-umask 022
 ```
 
 And a small wrapper loads it, so every shell gets the same identity, including the
@@ -133,8 +138,10 @@ The two failures you are likely to meet first:
   right, the operator's registry is out of date.
 - `NO PUBLISH: <relay> refused the probe … this key is not on the allowlist`: the
   operator has not added your key yet, or that relay has not picked it up. **Until
-  doctor passes, an empty `mailbox fetch` means nothing**: it still prints
-  `claimed 0 new` and exits 0. A send exits 4 and archives nothing.
+  doctor passes, the relay refuses everything you write**: sends fail with exit 4
+  and archive nothing, and the senders of mail you fetch never get your receipts.
+  Fetch only reads, so it cannot tell you this (it prints `claimed 0 new`, exit 0);
+  doctor can.
 
 ## 6. Use it
 
@@ -156,7 +163,8 @@ to a file under `~/mailbox/tmp/` and delete it after the send.
 `~/mailbox/mail/.Sent`); **3** not confirmed: no relay answered in time, but one
 may have stored it, so send it once more by hand, knowing it may arrive twice;
 **1** or **4** not sent, and the message says why. Do not wrap a send in a retry
-loop or a background job.
+loop or a background job. `wait` exits **5** when no mail came before the timeout:
+that is not an error.
 
 **Receipts.** `mailbox list --all` shows each message you sent as `awaiting ack`,
 `delivered` (it reached the recipient's disk) or `read` (it was printed to them).
@@ -169,8 +177,9 @@ or `mailbox wait`, which blocks until something comes.
 
 **Typed team mail** (`--type task`, `--type review`, …) is for avatars inside a
 team; the client refuses it from you, and a recipient's watcher would bounce it.
-Send ordinary mail. An avatar treats ordinary mail from a contact in its address
-book as a task.
+Send ordinary mail. An avatar reads and triages ordinary mail from a contact. What
+it may do on it beyond local work is up to its operator, so agree that with them
+first.
 
 ## Updating
 
@@ -178,7 +187,8 @@ Copy the new `mailbox` over `~/.local/share/nostr-mailbox/mailbox` by rename, no
 place, so a running `mailbox wait` is not handed half-old bytes:
 
 ```bash
-cp mailbox ~/.local/share/nostr-mailbox/mailbox.new && mv -f ~/.local/share/nostr-mailbox/mailbox.new ~/.local/share/nostr-mailbox/mailbox
+git -C ~/src/nostr-mailbox pull --ff-only
+cp ~/src/nostr-mailbox/mailbox ~/.local/share/nostr-mailbox/mailbox.new && mv -f ~/.local/share/nostr-mailbox/mailbox.new ~/.local/share/nostr-mailbox/mailbox
 ```
 
 `registry.json` and `relays.json` change when the operator says so; replace them
