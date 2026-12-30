@@ -5,6 +5,7 @@
 # nak is built from source, never downloaded: it is handed the private key, and upstream's own builds have neither checksums nor signatures.
 # Go checks every module against go.sum. A commit, not a tag, since a tag can be moved. To raise a version change its line and the sums below it.
 # Building needs a C compiler (nak's lmdb.go is only for cgo on amd64); that, Go and the sources are gone again at the end.
+# It compiles one package at a time (GOMAXPROCS), not one for each thread: slower, but the machine that builds the image runs other things meanwhile.
 set -euo pipefail
 
 NAK=fb21939f45538eff414068fa1bb6f1bea705f447  # v0.20.6
@@ -31,7 +32,7 @@ cd "$work/nak"
 git fetch --quiet --depth 1 https://github.com/fiatjaf/nak "$NAK"
 git checkout --quiet --detach FETCH_HEAD
 [ "$(git rev-parse HEAD)" = "$NAK" ]
-HOME=$work GOPATH=$work/path GOCACHE=$work/cache GOTOOLCHAIN=local CGO_ENABLED=1 "$work/go/bin/go" build -trimpath -ldflags="-s -w" -o /usr/local/bin/nak .
+HOME=$work GOPATH=$work/path GOCACHE=$work/cache GOTOOLCHAIN=local GOMAXPROCS=1 CGO_ENABLED=1 "$work/go/bin/go" build -trimpath -ldflags="-s -w" -o /usr/local/bin/nak .
 nak --version </dev/null
 cd /
 rm -rf "$work"
