@@ -273,8 +273,8 @@ was trying to solve by hand, and adopting it is a change of one variable.
 
 | | |
 |---|---|
-| `nak` | the Nostr CLI; the only binary dependency. In the harness image; elsewhere, built from source ([docs/install/general.md](docs/install/general.md)). |
-| `jq` | JSON, already present |
+| `nak` | the Nostr CLI; the only binary dependency. In the harness image; in another image, `scripts/programs` builds it; elsewhere, built from source by hand ([docs/install/general.md](docs/install/general.md)). |
+| `jq` | JSON, in the harness image; `scripts/programs` installs it in another one |
 | bash 4, GNU tools | `stat -c`, `find -printf`, `flock`, `timeout`: any current Linux; not stock macOS |
 | `AVATAR_ROOT` | the avatar's directory, default `/project` (the path inside our containers). Set it anywhere else. |
 | `MAILBOX_AVATAR` | this avatar's name **as it appears in `registry.json`**. Default: `AVATAR_NAME` in `$AVATAR_ROOT/harness/config`. |
@@ -363,11 +363,13 @@ originals in place — removing them is a git operation you do deliberately.
 
 ## No Go anywhere
 
-The component is five shell scripts, two skills and its docs. `scripts/mint-avatar-keys`
+The component is shell scripts, two skills and its docs. `scripts/mint-avatar-keys`
 was the last holdout — it ran a small Go program through docker to make a keypair —
 and now calls `nak key generate`, from either a host `nak` or straight from nak's
 module path through docker, pinned to the same commit the harness image builds. The
-minting side and the running side cannot be different code.
+minting side and the running side cannot be different code. `scripts/programs`, which
+builds nak into an image that does not have it, fetches a Go for that and removes it
+again.
 
 The private key never leaves a shell variable and `pass`: not the screen, not the
 scrollback, not the shell history, and not any process's argv. The two public
