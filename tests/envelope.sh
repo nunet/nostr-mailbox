@@ -73,7 +73,9 @@ via="$ONE"; envelope=1; program="$MAILBOX"
 mb() { local n="$1"; shift   # <who> <mailbox arguments>
     AVATAR_ROOT="$T/$n" NOSTR_MAILBOX_NSEC="${K[$n]}" NOSTR_MAILBOX_RELAY="$via" MAILBOX_ENVELOPE="$envelope" "$program" "$@" 2>&1; }
 sent() { sed -n 's/.*sent to [a-c]  (\([0-9a-f]\{64\}\)).*/\1/p' <<<"$1"; }   # what send said -> the id
-raw() { NOSTR_SECRET_KEY="${K[b]}" timeout 15 nak req --auth -k 3838 -i "$1" "$2" </dev/null 2>/dev/null | head -1; }   # as it lies on the relay
+raw() { local n ev   # <id> <relay>: as it lies there. nak can miss the relay's sign-in and then shows nothing: so nothing is asked three times
+    for n in 1 2 3; do ev="$(NOSTR_SECRET_KEY="${K[b]}" timeout 15 nak req --auth -k 3838 -i "$1" "$2" </dev/null 2>/dev/null | head -1)"
+        [[ -z "$ev" ]] || { printf '%s\n' "$ev"; return; }; done; }
 tags() { jq -c "[.tags[] | select(.[0] == \"$2\")]" <<<"$1"; }                # <event> <name>
 file() { find "$T/$1/mail/$2" -type f -name "*.$3.*" 2>/dev/null | head -1; } # <who> <"."|.Sent> <id>
 top() { sed '/^$/q' "$1"; }                                                    # a file's headers
@@ -173,7 +175,9 @@ toc="$(sent "$(mb a send c "to c")")"
 check "sending anew to somebody else is refused"              "$(no 'did not go to b' --first "$toc")"
 
 # --- a letter whose time is over ---------------------------------------------------------------
-short="$(sent "$(mb a send b --exp 1 "soon over")")"
+for n in 1 4 16; do     # on a busy machine the end can come before the letter is sent, and then it is refused
+    short="$(sent "$(mb a send b --exp "$n" "soon over")")"; [[ -z "$short" ]] || break
+done
 end="$(jq -r '.tags[] | select(.[0] == "expiration") | .[1]' <<<"$(raw "$short" "$ONE")")"
 until (( $(date +%s) >= ${end:-0} )); do sleep 0.1; done
 check "the relay still hands out a letter that is over"       "$([[ -n "$(raw "$short" "$ONE")" ]]; echo $?)"
