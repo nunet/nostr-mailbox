@@ -9,6 +9,7 @@
 #   mailbox mark-read <id>... | --all           mark handled mail seen without printing it
 #   mailbox send <avatar> --subject S [--type T [--task ID]] [--body-file F | body]
 #   mailbox reply <id> [--body-file F | body]   threaded reply
+#       with MAILBOX_ENVELOPE=1 both also take   [--cont NAME] [--exp SECONDS] [--first ID]
 #   mailbox delete <id>                         unsend mail YOU sent (NIP-09)
 #   mailbox list --all                          ... and the ack state of what you sent
 #   mailbox wait [--timeout SEC]                fetch until new mail arrives; print it
@@ -122,6 +123,22 @@ fi
 # wedged call is a message rather than a hung session.
 : "${MAILBOX_RELAY_TIMEOUT:=20}"
 
+# THE ENVELOPE, off unless MAILBOX_ENVELOPE=1. For agents that work by letters: a letter
+# then says which kind of answer it expects (`cont`), what it answers and which story it
+# belongs to (the "e" tags), and when it is over (`expiration`, NIP-40). Off, every tag,
+# header and word is as it was before. Both ends have it on, or neither: a letter without
+# an end is refused by an end that has it on.
+#
+# A letter that must not end is sent anew before its end. That is another event with
+# another id, so it names the first one (`first`). A letter's NAME is its `first`, else
+# its id: whatever points to a letter -- an answer, an ack, the check for "have I got
+# this already" -- uses the name, so it does not matter which of the two arrived.
+ENVELOPE=0; [[ "${MAILBOX_ENVELOPE:-}" == 1 ]] && ENVELOPE=1
+: "${MAILBOX_EXP:=604800}"          # a letter's time in seconds, when --exp says nothing
+: "${MAILBOX_EXP_ACK:=86400}"       # an ack's
+KIND_NAME='^[A-Z][A-Z0-9_-]{0,63}$'
+SECONDS_FROM_NOW='^[1-9][0-9]{0,8}$'
+
 die() { printf '\033[1;31mmailbox:\033[0m %s\n' "$*" >&2; exit 1; }
 die_rc() { local rc="$1"; shift; printf '\033[1;31mmailbox:\033[0m %s\n' "$*" >&2; exit "$rc"; }
 say() { printf '\033[1;34mmailbox:\033[0m %s\n' "$*"; }
@@ -210,9 +227,13 @@ nak_sign() { nak event "$@" </dev/null; }                   # <event args...> ->
 #
 # Subject and from_name are no longer tags: the subject rides inside the
 # ciphertext, and the sender's name is the registry's reading of the author key.
-nak_sign_message() { # <ciphertext> <to-hex> [<reply-to-id>] [ack] -> signed event
+nak_sign_message() { # <ciphertext> <to-hex> [<reply-to-id>] [ack] [<root-id> <end>] -> signed event
     local args=( -k "$KIND_MESSAGE" --tag "p=$2" --tag "encrypted=nip44" )
-    [[ -n "${3:-}" ]] && args+=( --tag "e=$3;;reply" )
+    # An answer to the first letter of a story has one tag, its root. A deeper one has
+    # both, the letter it answers first: render takes the first "e" for In-Reply-To.
+    [[ -n "${3:-}" && "$3" != "${5:-}" ]] && args+=( --tag "e=$3;;reply" )
+    [[ -n "${3:-}" && -n "${5:-}" ]] && args+=( --tag "e=$5;;root" )
+    [[ -n "${6:-}" ]] && args+=( --tag "expiration=$6" )
     # Asking is a tag on the message, so the request travels with it and the
     # receiver needs no out-of-band knowledge of who wants a receipt.
     [[ "${4:-}" == ack ]] && args+=( --tag "ack=request" )
@@ -302,9 +323,10 @@ nak_get() { # <event-id> -> the event from any relay that still serves it, or no
 # two facts this is. k records the kind reacted to, as NIP-25 asks. It is routed
 # like mail: to a relay the message's author reads.
 nak_ack() { # <message-id> <message-author-hex> <delivered|read>
-    local ev
+    local ev end=()
+    (( ENVELOPE )) && end=( --tag "expiration=$(( $(date +%s) + MAILBOX_EXP_ACK ))" )
     ev="$(nak_sign -k "$KIND_ACK" --tag "e=$1" --tag "p=$2" --tag "k=$KIND_MESSAGE" \
-        --tag "ack=$3" -c "+")" || return 1
+        --tag "ack=$3" "${end[@]}" -c "+")" || return 1
     publish_to "$(reg_name "$2")" "$ev" >/dev/null
 }
 
@@ -546,7 +568,22 @@ held_load() {
     done < <(find "$INBOX/new" "$INBOX/cur" "$SENT/cur" "$ACKS/cur" -maxdepth 1 -type f -printf '%f\n' 2>/dev/null \
              | cut -s -d. -f2)
 }
-held() { [[ -n "${HELD[$1]:-}" ]]; }   # <event-id>
+held() { [[ -n "${HELD[$1]:-}" ]]; }   # <event-id>, or "<author-hex> <name>" (see held_names)
+
+# The received letters by author and NAME, for a letter that came once and comes again
+# under another id. By author: a `first` is the sender's word, and without this one
+# sender could make another's letter vanish by naming it. Only what stands above a
+# file's first empty line counts; the rest is the letter's text.
+held_names() {
+    local key
+    while IFS= read -r key; do HELD[$key]=1; done < <(
+        find "$INBOX/new" "$INBOX/cur" -maxdepth 1 -type f -exec awk '
+            FNR == 1 { head = 1; author = id = first = "" }
+            head && $1 == "X-Nostr-Pubkey:"   { author = $2 }
+            head && $1 == "X-Nostr-Event-Id:" { id = $2 }
+            head && $1 == "X-Mailbox-First:"  { first = $2 }
+            head && $0 == ""                  { head = 0; print author " " (first != "" ? first : id) }' {} + 2>/dev/null)
+}
 
 # Events on stdin, one per line -> "<id><TAB><the line as it came>", in one jq for
 # the whole batch. A line that is not an event with an id is dropped, as before.
@@ -570,10 +607,11 @@ md_deliver() { # <folder> <event-id> <created_at> <flags> <new|cur> ; message on
 
 # An id or the start of one; a prefix that names two messages names none. Matched
 # against the id field of the name (<created>.<id>.<avatar>), nothing else.
-md_find() { # <id-or-prefix> -> the received message's path, or nothing
-    local hits
+md_find() { # <id-or-prefix> [sent] -> the received (or the sent) message's path, or nothing
+    local hits dirs=( "$INBOX/new" "$INBOX/cur" )
+    [[ "${2:-}" == sent ]] && dirs=( "$SENT/cur" )
     [[ "$1" =~ ^[A-Za-z0-9_-]+$ ]] || return 0
-    hits="$(find "$INBOX/new" "$INBOX/cur" -type f -name "*.$1*" 2>/dev/null \
+    hits="$(find "${dirs[@]}" -type f -name "*.$1*" 2>/dev/null \
             | grep -E "/[0-9]+\.$1[^./]*\.[^/]*$" || true)"
     (( $(grep -c . <<<"$hits") <= 1 )) || { warn "id $1 matches more than one message -- give more of it"; return 0; }
     printf '%s' "$hits"
@@ -673,10 +711,12 @@ ack_claim() { # -> count on stdout; fails if an ack could not be written
 # A team message's type and task id ride in the same object, not in tags: what a
 # message IS ("reset", "objection") is as much its content as its subject is.
 # A mailbox older than this one opens it and simply ignores the two fields.
-seal() { # <to-hex> <subject> <body> [<type> [<task>]]
-    local pt; pt="$(jq -nc --arg s "$2" --arg b "$3" --arg t "${4:-}" --arg k "${5:-}" \
+seal() { # <to-hex> <subject> <body> [<type> [<task> [<cont> [<first>]]]]
+    local pt; pt="$(jq -nc --arg s "$2" --arg b "$3" --arg t "${4:-}" --arg k "${5:-}" --arg c "${6:-}" --arg f "${7:-}" \
         '{subject: $s, body: $b} + (if $t != "" then {type: $t} else {} end)
-                                 + (if $k != "" then {task: $k} else {} end)')"
+                                 + (if $k != "" then {task: $k} else {} end)
+                                 + (if $c != "" then {cont: $c} else {} end)
+                                 + (if $f != "" then {first: $f} else {} end)')"
     (( $(printf '%s' "$pt" | wc -c) <= NIP44_MAX )) \
         || die "refusing to send: the message is over NIP-44's $NIP44_MAX-byte limit -- share the file and send its location"
     nak_encrypt "$1" "$pt"
@@ -691,6 +731,7 @@ open_event() { # event JSON on stdin -> event JSON on stdout; fails if it cannot
     # A type or task only ever comes from inside the ciphertext. One in the clear
     # tags would be an older or a forged sender's, and is dropped.
     ev="$(jq -c '.tags |= map(select(.[0] != "type" and .[0] != "task"))' <<<"$ev")"
+    (( ENVELOPE )) && ev="$(jq -c '.tags |= map(select(.[0] != "cont" and .[0] != "first"))' <<<"$ev")"
     if ! jq -e '.tags[] | select(.[0]=="encrypted" and .[1]=="nip44")' <<<"$ev" >/dev/null; then
         printf '%s' "$ev"; return 0
     fi
@@ -698,9 +739,34 @@ open_event() { # event JSON on stdin -> event JSON on stdout; fails if it cannot
     [[ "$peer" == "$MY_HEX" ]] && peer="$(jq -r '(.tags[] | select(.[0]=="p") | .[1]) // ""' <<<"$ev" | head -1)"
     pt="$(nak_decrypt "$peer" "$(jq -r '.content' <<<"$ev")" 2>/dev/null)" || return 1
     jq -e 'has("subject") and has("body")' <<<"$pt" >/dev/null 2>&1 || return 1
-    jq -c --argjson pt "$pt" '.content = $pt.body | .tags += [["subject", $pt.subject]]
+    # cont and first as they came, whatever they are: envelope_name then says no.
+    jq -c --argjson pt "$pt" --argjson on "$ENVELOPE" '.content = $pt.body | .tags += [["subject", $pt.subject]]
         | if ($pt.type | type) == "string" then .tags += [["type", $pt.type]] else . end
-        | if ($pt.task | type) == "string" then .tags += [["task", $pt.task]] else . end' <<<"$ev"
+        | if ($pt.task | type) == "string" then .tags += [["task", $pt.task]] else . end
+        | if $on == 1 and $pt.cont != null then .tags += [["cont", $pt.cont]] else . end
+        | if $on == 1 and $pt.first != null then .tags += [["first", $pt.first]] else . end' <<<"$ev"
+}
+
+# Is an opened letter's envelope in order? Then its NAME; else nothing, and it fails.
+# \z and not $: $ also matches before a last newline, and these go into headers.
+envelope_name() { # opened event JSON on stdin -> its first, else its id
+    jq -er 'def tag($n): [.tags[] | select(.[0] == $n)];
+        def is($form): type == "string" and test("\\A" + $form + "\\z");
+        def hex: is("[0-9a-f]{64}");
+        def name: is("[A-Z][A-Z0-9_-]{0,63}");
+        if (tag("expiration") | length == 1 and (.[0][1] | is("[0-9]{1,12}")))
+            and all(tag("e")[]; .[1] | hex)
+            and ([tag("e")[][3]] | . == [] or . == ["root"] or . == ["reply", "root"])
+            and all(tag("type")[], tag("cont")[]; .[1] | name)
+            and all(tag("first")[]; .[1] | hex)
+        then tag("first")[0][1] // .id else empty end' 2>/dev/null
+}
+
+# Is it over? Asked of the event as it came, before anything else is: a letter that is
+# over is not handed over whoever signed it, and it comes back with each fetch for a day.
+envelope_over() { # event JSON on stdin
+    jq -e --argjson now "$(date +%s)" 'any(.tags[]; .[0] == "expiration"
+        and (.[1] | type == "string" and test("\\A[0-9]{1,12}\\z") and tonumber <= $now))' >/dev/null 2>&1
 }
 
 # ────────────────────────────────────────────────────── rfc 5322 ──────────────
@@ -741,6 +807,12 @@ render() { # event JSON on stdin -> RFC 5322 on stdout
     mtask=$(jq -r '(.tags[] | select(.[0]=="task") | .[1]) // ""' <<<"$ev" | head -1 | tr -d '\r\n')
     [[ -n "$mtype" ]] && printf 'X-Mailbox-Type: %s\n' "$mtype"
     [[ -n "$mtask" ]] && printf 'X-Mailbox-Task: %s\n' "$mtask"
+    # The story it belongs to: its root, else its own name. Then its end, and the two sealed ones.
+    (( ENVELOPE )) && jq -r 'def tag($n): [.tags[] | select(.[0] == $n) | .[1]][0];
+        "X-Mailbox-Trace: \([.tags[] | select(.[0] == "e" and .[3] == "root") | .[1]][0] // tag("first") // .id)",
+        "X-Mailbox-Exp: \(tag("expiration"))",
+        (tag("cont") | select(. != null) | "X-Mailbox-Cont: \(.)"),
+        (tag("first") | select(. != null) | "X-Mailbox-First: \(.)")' <<<"$ev"
     printf 'X-Nostr-Event-Id: %s\n' "$id"
     printf 'X-Nostr-Pubkey: %s\n' "$from_hex"
     printf 'X-Nostr-Kind: %s\n' "$(jq -r '.kind' <<<"$ev")"
@@ -756,6 +828,15 @@ render() { # event JSON on stdin -> RFC 5322 on stdout
 }
 
 hdr() { sed -n "/^$2:/{s/^$2:[[:space:]]*//;p;q}" "$1"; }
+
+# hdr for a header that may be missing: it stops at the first empty line, so a line of
+# the letter's text is never taken for one.
+head_of() { sed -n "/^\$/q; /^$2:/{s/^$2:[[:space:]]*//;p;q}" "$1"; }   # <file> <header>
+name_of() { # <file> -> the letter's NAME (see THE ENVELOPE); off, its id
+    local first=""
+    (( ENVELOPE )) && first="$(head_of "$1" X-Mailbox-First)"
+    printf '%s' "${first:-$(hdr "$1" X-Nostr-Event-Id)}"
+}
 
 # ───────────────────────────────────────────────────────── commands ───────────
 # The body comes from an inline argument or --body-file, never from stdin. Stdin
@@ -853,12 +934,14 @@ cmd_fetch() {
         die "fetch failed: could not read the events the relays returned -- nothing was claimed and the maildir is unchanged"
     fi
 
-    local n=0 dup=0 bad=0 failed=0 ev id created opened
+    local n=0 dup=0 bad=0 failed=0 over=0 ev id created opened name author
     reject() { bad=$((bad+1)); printf '  REJECTED %s: %s\n' "${id:0:8}" "$1" >&2; }
     held_load
+    (( ENVELOPE )) && held_names
     while IFS=$'\t' read -r id ev; do
         [[ -n "$ev" ]] || continue
         if held "$id"; then dup=$((dup+1)); continue; fi
+        if (( ENVELOPE )) && printf '%s' "$ev" | envelope_over; then over=$((over+1)); continue; fi
         # Fail closed, three times. An event that does not verify is not archived --
         # the relay's allowlist is not a substitute for checking the signature
         # ourselves. A valid signature only proves SOME key signed it, so the key
@@ -867,6 +950,12 @@ cmd_fetch() {
         if ! printf '%s' "$ev" | nak_verify; then reject "signature does not verify"; continue; fi
         if [[ -z "$(reg_name "$(jq -r '.pubkey' <<<"$ev")")" ]]; then reject "sender is not in the registry"; continue; fi
         if ! opened="$(printf '%s' "$ev" | open_event)"; then reject "cannot decrypt"; continue; fi
+        name="$id"
+        if (( ENVELOPE )); then
+            if ! name="$(printf '%s' "$opened" | envelope_name)"; then reject "its envelope is not in order"; continue; fi
+            author="$(jq -r '.pubkey' <<<"$ev")"
+            if held "$author $name"; then dup=$((dup+1)); continue; fi
+        fi
         created=$(jq -r '.created_at' <<<"$ev")
         # Asked, not left to errexit: the watcher runs a fetch with errexit off, and
         # mail that did not reach the disk is not claimed, not acked and not held.
@@ -874,10 +963,11 @@ cmd_fetch() {
             failed=1; warn "could not write ${id:0:8} into the maildir -- it stays on the relay"; continue
         fi
         HELD[$id]=1; n=$((n+1))
+        (( ENVELOPE )) && HELD["$author $name"]=1
         # Delivered, meaning: it is on this avatar's disk. Acked after the archive
         # write, never before -- a receipt for a message we then failed to keep
         # would be a lie, and the order is the only thing that guarantees it.
-        printf '%s' "$ev" | ack_requested && ack_publish "$id" "$(jq -r '.pubkey' <<<"$ev")" delivered
+        printf '%s' "$ev" | ack_requested && ack_publish "$name" "$(jq -r '.pubkey' <<<"$ev")" delivered
     done < "$raw.ids"
     rm -f "$raw" "$raw.ids"
     # The marks move only when every write of both loops worked: after a failed
@@ -886,7 +976,7 @@ cmd_fetch() {
     acked="$(ack_claim)" || failed=1
     acked="${acked:-0}"
     if (( failed )); then rm -f "$FETCH_PENDING"; else fetch_commit; fi
-    say "claimed $n new, skipped $dup already held$( ((bad)) && printf ', REJECTED %d unverified' "$bad")$( (( acked )) && printf ', %d ack(s) for mail you sent' "$acked")$( (( FETCH_FULL )) && printf ', full read')$( (( failed )) && printf ', a write FAILED: no mark moved, the next fetch asks for the same span again')"
+    say "claimed $n new, skipped $dup already held$( ((bad)) && printf ', REJECTED %d unverified' "$bad")$( ((over)) && printf ', %d over their time' "$over")$( (( acked )) && printf ', %d ack(s) for mail you sent' "$acked")$( (( FETCH_FULL )) && printf ', full read')$( (( failed )) && printf ', a write FAILED: no mark moved, the next fetch asks for the same span again')"
     return "$failed"
 }
 
@@ -897,7 +987,7 @@ list_line() { # <archived file> -> one line: state, short id, who, [type], subje
     # wrote it -- but whether the other end has. An asked-for ack that has
     # not come back is worth seeing as "sent", not as silence.
     if [[ "$f" == */.Sent/* ]]; then
-        state="$(ack_state "$id")"
+        state="$(ack_state "$(name_of "$f")")"
         if [[ -n "$state" ]]; then label="$state"
         elif [[ "$(hdr "$f" X-Nostr-Ack-Request)" == yes ]]; then label="awaiting ack"
         else label="sent"; fi
@@ -950,12 +1040,32 @@ cmd_read() {
     local first=0 want="" msg_id="" author=""
     [[ "$f" == */new/* ]] && first=1
     want="$(hdr "$f" X-Nostr-Ack-Request)"
-    msg_id="$(hdr "$f" X-Nostr-Event-Id)"
+    msg_id="$(name_of "$f")"
     author="$(hdr "$f" X-Nostr-Pubkey)"
     cat "$f"
     md_mark_seen "$f"
     (( first )) && [[ "$want" == yes ]] && ack_publish "$msg_id" "$author" read
     return 0
+}
+
+# Where a new letter stands: cmd_send's `first`, `reply` and `root`, from ids as they were
+# typed to NAMES. A letter sent anew stands where the first one stood.
+envelope_place() {
+    local f
+    if [[ -n "$first" ]]; then
+        f="$(md_find "$first" sent)"; [[ -n "$f" ]] || die "no letter with id $first among those you sent"
+        [[ "$(hdr "$f" To | cut -d' ' -f1)" == "$to" ]] || die "$first did not go to $to"
+        first="$(name_of "$f")"
+        if [[ -z "$reply" ]]; then
+            reply="$(head_of "$f" In-Reply-To)"; reply="${reply#<}"; reply="${reply%@nostr>}"
+            root="$(head_of "$f" X-Mailbox-Trace)"
+            return 0
+        fi
+    fi
+    [[ -n "$reply" ]] || return 0
+    f="$(md_find "$reply")"; [[ -n "$f" ]] || die "no letter with id $reply among those you received"
+    reply="$(name_of "$f")"
+    root="$(head_of "$f" X-Mailbox-Trace)"; root="${root:-$reply}"
 }
 
 cmd_send() {
@@ -965,7 +1075,7 @@ cmd_send() {
     # work between avatars desynced on 2026-10-12; a missing receipt is the only
     # thing a sender can notice, and the watcher says so (ack_overdue). --ack is
     # accepted for the callers that still pass it.
-    local subject="" reply="" body_file="" ack=ack type="" task=""
+    local subject="" reply="" body_file="" ack=ack type="" task="" cont="" exp="" first="" root="" end=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --subject|--reply|--body-file|--type|--task)
@@ -979,6 +1089,15 @@ cmd_send() {
                 esac
                 shift 2 ;;
             --ack)       shift ;;
+            --cont|--exp|--first)
+                (( ENVELOPE )) || break
+                [[ $# -ge 2 && -n "$2" ]] || die "$1 needs a value"
+                case "$1" in
+                    --cont)  cont="$2" ;;
+                    --exp)   exp="$2" ;;
+                    --first) first="$2" ;;
+                esac
+                shift 2 ;;
             *)           break ;;
         esac
     done
@@ -986,7 +1105,14 @@ cmd_send() {
     [[ "$task" =~ ^[A-Za-z0-9._:/-]{0,64}$ ]] || die "a task id is up to 64 of: letters, digits and . _ : / -"
     # Refused here, before anything is signed: the recipient's watcher would only
     # bounce it, and a bounce costs a round trip.
-    if [[ -n "$type" ]]; then
+    # With the envelope on no team is asked: which kinds there are is the agents' matter.
+    if (( ENVELOPE )); then
+        [[ -z "$type" || "$type" =~ $KIND_NAME ]] || die "a type is a name in capitals: A to Z, digits, _ and -, up to 64"
+        [[ -z "$cont" || "$cont" =~ $KIND_NAME ]] || die "--cont is a name in capitals: A to Z, digits, _ and -, up to 64"
+        [[ "${exp:=$MAILBOX_EXP}" =~ $SECONDS_FROM_NOW ]] || die "--exp is a number of seconds from now, 1 to 999999999"
+        envelope_place
+        end=$(( $(date +%s) + exp ))
+    elif [[ -n "$type" ]]; then
         local why; if why="$(illegal_out "$to" "$type" "$task")"; then die "refusing to send: $why"; fi
     fi
     # Body from --body-file OR one inline argument, never both, never stdin.
@@ -1013,8 +1139,8 @@ cmd_send() {
     [[ -n "$to_hex" ]] || die "unknown recipient $to -- not in the registry; try: mailbox contacts"
     md_init
     local sealed ev
-    sealed="$(seal "$to_hex" "$subject" "$body" "$type" "$task")" || die "encryption failed -- nothing was sent"
-    ev="$(nak_sign_message "$sealed" "$to_hex" "$reply" "$ack")" || die "signing failed -- nothing was sent"
+    sealed="$(seal "$to_hex" "$subject" "$body" "$type" "$task" "$cont" "$first")" || die "encryption failed -- nothing was sent"
+    ev="$(nak_sign_message "$sealed" "$to_hex" "$reply" "$ack" "$root" "$end")" || die "signing failed -- nothing was sent"
     # nak exiting 0 is not proof that it produced an event. It has been seen to exit
     # clean having printed nothing at all, and an unchecked empty result was ARCHIVED:
     # two empty fields make the filename "..<avatar>:2,S", a dotfile that `ls .Sent/cur`
@@ -1051,7 +1177,8 @@ cmd_reply() {
     parent="$(hdr "$f" X-Nostr-Event-Id)"
     peer="$(hdr "$f" From | cut -d' ' -f1)"
     subject="$(hdr "$f" Subject)"
-    [[ "$subject" == Re:* ]] || subject="Re: $subject"
+    if (( ENVELOPE )) && [[ -z "$subject" ]]; then :    # a letter need not have one, nor its answer
+    elif [[ "$subject" != Re:* ]]; then subject="Re: $subject"; fi
     shift
     cmd_send "$peer" --subject "$subject" --reply "$parent" "$@"
     md_mark_replied "$f"
