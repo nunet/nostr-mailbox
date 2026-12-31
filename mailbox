@@ -21,6 +21,8 @@
 # EXIT STATUS: 0 ok; 1 refused or misused (the message says which); 3 a relay did
 # not answer in time; 4 a relay refused or could not be reached; 5 `wait` saw no
 # mail before its timeout; 6 `watch` found another watcher running for this avatar.
+# With MAILBOX_ENVELOPE=1, of `send` and `reply`: 3 nobody was there to take the letter,
+# it is kept and goes out later; 4 a relay said no, it is not kept.
 #
 # WHICH RELAY
 #
@@ -93,6 +95,7 @@ KIND_PROBE=23838
 
 RC_TIMEOUT=3; RC_REFUSED=4; RC_NO_MAIL=5; RC_LOCKED=6
 PUBLISH_WHY=""   # set by publish_to: why it failed, per relay
+PUBLISH_VIA=""   # and the relay that took it
 
 : "${AVATAR_ROOT:=/project}"
 
@@ -250,13 +253,33 @@ nak_put() { printf '%s' "$1" | nak_relay event "$2" >/dev/null; }   # <signed-ev
 # other ESC + final byte -- so none leaves debris; a stray control byte becomes a
 # blank. Bytes, not characters: non-ASCII text becomes blanks too. Relay reasons
 # are ASCII in practice.
-nak_why() { # <captured stderr> -> ": <reason>" or nothing
-    local s
-    s="$(printf '%s' "$1" \
+nak_line() { # <captured stderr> -> the same as one plain line
+    printf '%s' "$1" \
         | LC_ALL=C sed -E $'s/\033\\][^\a\033]*(\a|\033\\\\)//g; s/\033\\[[0-?]*[ -/]*[@-~]//g; s/\033[ -/]*[0-~]//g' \
-        | LC_ALL=C tr -c '[:print:]' ' ' | tr -s ' ' | sed 's/^ //; s/ $//')"
+        | LC_ALL=C tr -c '[:print:]' ' ' | tr -s ' ' | sed 's/^ //; s/ $//'
+}
+nak_why() { # <captured stderr> -> ": <reason>" or nothing
+    local s; s="$(nak_line "$1")"
     [[ -n "$s" ]] && printf ': %s' "${s:0:300}"
     return 0
+}
+
+# Did the relay itself say no, or was nobody there? nak ends with 3 when it reached none,
+# but with the same 123 for a relay's no and for a relay lost on the way. Only a no has
+# the relay's own words behind "failed: msg: " (measured: a relay that refuses,
+# is away, stays silent, hangs up). Two of those words mean "not now" and are no
+# refusal of this letter: rate-limited and error (NIP-01). And auth-required is what a
+# relay says as long as it does not know us, so also when the sign-in got lost on the
+# way: a no only if the relay refused the sign-in itself, "auth error: msg: ".
+relay_says_no() { # <captured stderr>
+    local s why; s="$(nak_line "$1")"
+    [[ "$s" == *"failed: msg: "* ]] || return 1
+    why="${s##*failed: msg: }"
+    if [[ "$why" == auth-required:* ]]; then
+        [[ "$s" == *"auth error: msg: "* ]] || return 1
+        why="${s##*auth error: msg: }"
+    fi
+    [[ ! "$why" =~ ^(rate-limited|error): ]]
 }
 
 # Which of our relays a contact reads, in OUR order. A contact whose entry names no
@@ -279,22 +302,28 @@ publish_to() { # <registry-name> <signed-event> -> the URL that took it
     # PUBLISH_WHY: on failure, each relay's "<url>: <reason>", "; "-joined, for a
     # caller that prints one summary line of its own (ack_publish) -- readable only
     # when publish_to was not run in a $( ) subshell.
-    local urls url rc err out="$RC_TIMEOUT"
-    PUBLISH_WHY=""
+    # With the envelope on, RC_REFUSED means that every relay we may use said no. As long
+    # as one of them was not there, the letter may still go out: RC_TIMEOUT.
+    local urls url rc err out="$RC_TIMEOUT" away=0
+    PUBLISH_WHY=""; PUBLISH_VIA=""
     urls="$(routes_to "$1")"
     [[ -n "$urls" ]] || { PUBLISH_WHY="none of our relays is one $1 reads"
         warn "none of our relays is one $1 reads (registry.json \"relays\")"; return 1; }
     while IFS= read -r url; do
         rc=0; err="$(nak_put "$2" "$url" 2>&1)" || rc=$?
-        (( rc == 0 )) && { PUBLISH_WHY=""; printf '%s\n' "$url"; return 0; }
+        (( rc == 0 )) && { PUBLISH_WHY=""; PUBLISH_VIA="$url"; printf '%s\n' "$url"; return 0; }
         if (( rc == 124 )); then
             warn "relay $url did not answer within ${MAILBOX_RELAY_TIMEOUT}s"
-            PUBLISH_WHY+="${PUBLISH_WHY:+; }$url: did not answer within ${MAILBOX_RELAY_TIMEOUT}s"
+            PUBLISH_WHY+="${PUBLISH_WHY:+; }$url: did not answer within ${MAILBOX_RELAY_TIMEOUT}s"; away=1
+        elif (( ENVELOPE )) && ! relay_says_no "$err"; then
+            warn "relay $url could not be reached or cannot take it now (nak exit $rc)$(nak_why "$err")"
+            PUBLISH_WHY+="${PUBLISH_WHY:+; }$url$(nak_why "$err")"; away=1
         else
             warn "relay $url refused it or could not be reached (nak exit $rc)$(nak_why "$err")"
             PUBLISH_WHY+="${PUBLISH_WHY:+; }$url$(nak_why "$err")"; out="$RC_REFUSED"
         fi
     done <<<"$urls"
+    if (( ENVELOPE && away )); then out="$RC_TIMEOUT"; fi
     return "$out"
 }
 
@@ -549,7 +578,13 @@ SENT="$MAILBOX_ROOT/.Sent"
 # cannot match an ack and report the message itself as already held.
 ACKS="$MAILBOX_ROOT/.Acks"
 
-md_init() { mkdir -p "$INBOX"/{tmp,new,cur} "$SENT"/{tmp,new,cur} "$ACKS"/{tmp,cur}; }
+# With the envelope on: letters on their way out (see the outbox below).
+OUTBOX="$MAILBOX_ROOT/.Outbox"
+
+md_init() {
+    mkdir -p "$INBOX"/{tmp,new,cur} "$SENT"/{tmp,new,cur} "$ACKS"/{tmp,cur}
+    if (( ENVELOPE )); then mkdir -p "$OUTBOX"/{tmp,cur}; fi
+}
 
 # A message is already claimed if any file names its event id. The archive is the
 # index; there is nothing else to consult.
@@ -849,6 +884,55 @@ require_body() { # <body> -- dies if empty or whitespace-only
     [[ -n "${1//[[:space:]]/}" ]] || die "refusing to send: the body is empty or only whitespace"
 }
 
+# ─────────────────────────────────────────────────────── outbox ──────────────
+# With the envelope on, a signed letter lies here from before it is sent until a relay took
+# it (then .Sent has it) or said no. So none is lost when nobody is there, or when this
+# program is killed on the way. What is left here goes out later as the same event under
+# the same id; a relay that had it already says "duplicate", and that is an OK too.
+#
+# One program at a time has a letter. The lock ends with the program, however that ends --
+# and with the nak it started, which may still be sending.
+OUT_FILE=""; OUT_LOCK=""
+
+outbox_put() { # <signed event> <id> <created_at> -> OUT_FILE, and it is ours
+    local name="$3.$2"
+    printf '%s\n' "$1" > "$OUTBOX/tmp/$name" && exec {OUT_LOCK}< "$OUTBOX/tmp/$name" && flock -n "$OUT_LOCK" \
+        && mv "$OUTBOX/tmp/$name" "$OUTBOX/cur/$name" && OUT_FILE="$OUTBOX/cur/$name"
+}
+
+# One that was left here. Looked for again once it is locked: whoever had it may have sent it.
+outbox_take() { # <file> -> fails if another program has it, or it is gone
+    [[ -f "$1" ]] && exec {OUT_LOCK}< "$1" || return 1
+    if flock -n "$OUT_LOCK" && [[ -f "$1" ]]; then OUT_FILE="$1"; return 0; fi
+    exec {OUT_LOCK}<&-; return 1
+}
+
+# Archived first and only then out of the outbox: killed in between, it is sent once more,
+# and archived under the same name.
+outbox_send() { # sends OUT_FILE
+    # rc 0: a relay took it (PUBLISH_VIA). RC_TIMEOUT: nobody there, it stays. 2: a relay
+    # took it, but it could not be archived; it stays. Else it is gone, PUBLISH_WHY says why.
+    local ev id created to rc=0
+    ev="$(cat "$OUT_FILE")" || return 2
+    id="$(jq -r .id <<<"$ev")"; created="$(jq -r .created_at <<<"$ev")"
+    to="$(reg_name "$(jq -r 'first(.tags[] | select(.[0] == "p"))[1]' <<<"$ev")")"
+    if printf '%s' "$ev" | envelope_over; then PUBLISH_WHY="its end came first"; rc="$RC_REFUSED"
+    elif [[ -z "$to" ]]; then PUBLISH_WHY="whom it is for is no longer in the registry"; rc="$RC_REFUSED"
+    else publish_to "$to" "$ev" >/dev/null || rc=$?; fi
+    (( rc == RC_TIMEOUT )) && return "$rc"
+    if (( rc == 0 )); then archive_sent "$ev" "$id" "$created" || return 2; fi
+    rm -f "$OUT_FILE"
+    return "$rc"
+}
+
+# The DECRYPTED copy: the event's content is ciphertext, so writing that to .Sent would
+# store a message its own sender cannot read. Decrypting what was published also means a
+# message that cannot be opened again fails loudly here rather than at the reader.
+archive_sent() { # <signed event> <id> <created_at>
+    local opened; opened="$(printf '%s' "$1" | open_event)" || return 1
+    printf '%s' "$opened" | render | md_deliver "$SENT" "$2" "$3" "S" cur >/dev/null
+}
+
 cmd_doctor() {
     local ok=0
     command -v nak >/dev/null && say "nak: $(nak --version 2>&1 | head -1)" \
@@ -1048,17 +1132,28 @@ cmd_read() {
     return 0
 }
 
+# What stands above the text of a letter we sent. The outbox is asked first: a letter leaves
+# it only once .Sent has it.
+sent_heads() { # <id-or-prefix> -> its headers, or nothing
+    local f was=""
+    [[ "$1" =~ ^[0-9a-f]+$ ]] || return 0
+    f="$(find "$OUTBOX/cur" -type f -name "*.$1*" 2>/dev/null || true)"
+    [[ -f "$f" ]] && was="$(open_event < "$f" | render | sed '/^$/,$d' || true)"
+    if [[ -z "$was" ]]; then f="$(md_find "$1" sent)"; [[ -n "$f" ]] && was="$(sed '/^$/,$d' "$f")"; fi
+    printf '%s' "$was"
+}
+
 # Where a new letter stands: cmd_send's `first`, `reply` and `root`, from ids as they were
 # typed to NAMES. A letter sent anew stands where the first one stood.
 envelope_place() {
-    local f
+    local f was
     if [[ -n "$first" ]]; then
-        f="$(md_find "$first" sent)"; [[ -n "$f" ]] || die "no letter with id $first among those you sent"
-        [[ "$(hdr "$f" To | cut -d' ' -f1)" == "$to" ]] || die "$first did not go to $to"
-        first="$(name_of "$f")"
+        was="$(sent_heads "$first")"; [[ -n "$was" ]] || die "no letter with id $first among those you sent"
+        [[ "$(head_of - To <<<"$was" | cut -d' ' -f1)" == "$to" ]] || die "$first did not go to $to"
+        first="$(head_of - X-Mailbox-First <<<"$was")"; first="${first:-$(head_of - X-Nostr-Event-Id <<<"$was")}"
         if [[ -z "$reply" ]]; then
-            reply="$(head_of "$f" In-Reply-To)"; reply="${reply#<}"; reply="${reply%@nostr>}"
-            root="$(head_of "$f" X-Mailbox-Trace)"
+            reply="$(head_of - In-Reply-To <<<"$was")"; reply="${reply#<}"; reply="${reply%@nostr>}"
+            root="$(head_of - X-Mailbox-Trace <<<"$was")"
             return 0
         fi
     fi
@@ -1068,6 +1163,7 @@ envelope_place() {
     root="$(head_of "$f" X-Mailbox-Trace)"; root="${root:-$reply}"
 }
 
+SEND_RC=0   # RC_TIMEOUT when the letter is kept: no failure (an answer is an answer), but not sent
 cmd_send() {
     [[ $# -ge 1 ]] || die "usage: mailbox send <avatar> --subject S [--type T [--task ID]] [--body-file F | <inline body>]"
     local to="$1"; shift
@@ -1153,6 +1249,19 @@ cmd_send() {
         "signing printed no event -- treat it as NOT SENT and retry; nothing was archived"
     # A relay's OK is the proof of sending, and nak exits non-zero without one.
     local prc=0
+    if (( ENVELOPE )); then
+        outbox_put "$ev" "$id" "$created" || die "NOT SENT: $OUTBOX cannot be written"
+        outbox_send || prc=$?
+        case "$prc" in
+            0) say "sent to $to  ($id)  via $PUBLISH_VIA" ;;
+            2) die "sent $id, but it could not be archived -- it stays in $OUTBOX" ;;
+            "$RC_TIMEOUT") warn "NOT SENT YET: nobody was there to take the letter to $to  ($id) -- it is kept in $OUTBOX, to be tried until $(date -u -d "@$end" +%FT%TZ)"
+                SEND_RC="$prc" ;;
+            "$RC_REFUSED") die_rc "$prc" "NOT SENT: refused, so it is not kept -- $PUBLISH_WHY" ;;
+            *) die "NOT SENT: $PUBLISH_WHY" ;;
+        esac
+        return 0
+    fi
     via="$(publish_to "$to" "$ev")" || prc=$?
     case "$prc" in
         0) ;;
@@ -1160,13 +1269,8 @@ cmd_send() {
         "$RC_REFUSED") die_rc "$prc" "NOT SENT: no relay took it (refused or unreachable) -- nothing was archived" ;;
         *)             die "NOT SENT: no relay of ours is one $to reads -- nothing was archived" ;;
     esac
-    # Only then archive, and archive the DECRYPTED copy: $ev's content is ciphertext
-    # now, so writing it to .Sent would store a message its own sender cannot read.
-    # Decrypting what was actually published also means a message that cannot be
-    # opened again fails loudly here rather than at the reader.
-    local opened
-    opened="$(printf '%s' "$ev" | open_event)" || die "sent $id, but could not decrypt it back for the archive"
-    printf '%s' "$opened" | render | md_deliver "$SENT" "$id" "$created" "S" cur >/dev/null
+    # Only then archive.
+    archive_sent "$ev" "$id" "$created" || die "sent $id, but could not archive it"
     say "sent to $to  ($id)  via $via"
 }
 
@@ -1468,8 +1572,8 @@ case "${1:-doctor}" in
     fetch)    shift; cmd_fetch "$@" ;;
     list)     shift; cmd_list "$@" ;;
     read)     shift; cmd_read "$@" ;;
-    send)     shift; cmd_send "$@" ;;
-    reply)    shift; cmd_reply "$@" ;;
+    send)     shift; cmd_send "$@"; exit "$SEND_RC" ;;
+    reply)    shift; cmd_reply "$@"; exit "$SEND_RC" ;;
     delete)   shift; cmd_delete "$@" ;;
     mark-read) shift; cmd_mark_read "$@" ;;
     wait)     shift; cmd_wait "$@" ;;

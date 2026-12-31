@@ -90,7 +90,9 @@ check "local down: a -> d falls back to public"        "$(grep -q "via ws://127.
 out="$(mb d fetch)"
 check "d fetches it with local down -- and says local is down" \
                                                         "$(grep -q 'claimed 1 new' <<<"$out" && grep -q 'could not be read' <<<"$out"; echo $?)"
-check "d's receipt reaches a by the fallback too"       "$(mb a fetch | grep -q '1 ack(s)'; echo $?)"
+said="$(mb a fetch)"
+check "d's receipt reaches a by the fallback too"       "$(grep -q '1 ack(s)' <<<"$said"; echo $?)"
+grep -q '1 ack(s)' <<<"$said" || printf '          d said: %s\n          a said: %s\n' "$out" "$said"
 out="$(mb c fetch)"
 check "c, whose only relay is down: the fetch FAILS"   "$(grep -q 'fetch failed' <<<"$out"; echo $?)"
 out="$(mb a send c --subject "c is unreachable" "body")"
