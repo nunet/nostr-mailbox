@@ -612,6 +612,18 @@ ACKS="$MAILBOX_ROOT/.Acks"
 # With the envelope on: letters on their way out (see the outbox below).
 OUTBOX="$MAILBOX_ROOT/.Outbox"
 
+# With the envelope on: what `run` keeps (see there), and the lock of whoever takes letters
+# in, `run` or a fetch by hand beside it. One at a time, from the look at what is held to the
+# last letter written, or both hand over the same one. CLAIM_LAST: who had it before us.
+RUN="$MAILBOX_ROOT/.run"
+CLAIM=""; CLAIM_LAST=""; CLAIM_ME="$$-$RANDOM$RANDOM"
+claim_lock() {
+    (( ENVELOPE )) || return 0
+    mkdir -p "$RUN" && exec {CLAIM}<> "$RUN/claim" && flock "$CLAIM" || die "$RUN/claim cannot be locked"
+    CLAIM_LAST="$(<"$RUN/claim")"; printf '%s\n' "$CLAIM_ME" > "$RUN/claim"
+}
+claim_free() { [[ -n "$CLAIM" ]] || return 0; exec {CLAIM}>&-; CLAIM=""; }
+
 md_init() {
     mkdir -p "$INBOX"/{tmp,new,cur} "$SENT"/{tmp,new,cur} "$ACKS"/{tmp,cur}
     if (( ENVELOPE )); then mkdir -p "$OUTBOX"/{tmp,cur}; fi
@@ -750,39 +762,45 @@ ack_state() { # <message-id> -> "" | delivered | read; with the envelope "" | ar
 # avatar the message was actually ADDRESSED to. Without that check any registry
 # member could tick someone else's message, and a false "delivered" is worse
 # than none -- it is the sender believing a message landed when it did not.
+ack_take() { # <id> <event> ; counts in its caller's n and failed
+    local id="$1" ev="$2" msg state author who sent_to f number
+    [[ -n "$ev" ]] || return 0
+    held "$id" && return 0
+    printf '%s' "$ev" | nak_verify || return 0
+    HELD[$id]=1                                     # verified: a second relay's copy is the same ack
+    author="$(jq -r '.pubkey' <<<"$ev")"
+    who="$(reg_name "$author")"; [[ -n "$who" ]] || return 0
+    msg="$(jq -r '(.tags[] | select(.[0]=="e") | .[1]) // ""' <<<"$ev" | head -1)"
+    state="$(jq -r '(.tags[] | select(.[0]=="ack") | .[1]) // ""' <<<"$ev" | head -1)"
+    number=""
+    if (( ENVELOPE )); then      # one without a number is from before: it is the lowest
+        [[ "$state" == delivered ]] && state=arrived
+        number="$(jq -r 'first(.tags[] | select(.[0] == "n") | .[1]) // "0"' <<<"$ev")"
+        [[ "$msg" =~ ^[0-9a-f]{64}$ && "$state" =~ ^(arrived|read|left)$ && "$number" =~ ^(0|[1-9][0-9]{0,8})$ ]] || return 0
+        number="-$number"
+    else
+        [[ -n "$msg" && ( "$state" == delivered || "$state" == read ) ]] || return 0
+    fi
+    f="$(find "$SENT/cur" -type f -name "*.$msg.*" 2>/dev/null | head -1)"
+    # Sent anew while the first one was in the outbox: only the new one names it.
+    [[ -z "$f" ]] && (( ENVELOPE )) && f="$(grep -rlxF -- "X-Mailbox-First: $msg" "$SENT/cur" 2>/dev/null | head -1)"
+    [[ -n "$f" ]] || return 0                       # not a message we sent
+    sent_to="$(hdr "$f" To | cut -d' ' -f1)"
+    [[ "$sent_to" == "$who" ]] || return 0          # not from the addressee
+    # Asked, because the caller runs this inside $( ), where errexit is off.
+    if ! { printf '%s' "$ev" > "$ACKS/tmp/x.$$" \
+           && mv "$ACKS/tmp/x.$$" "$ACKS/cur/$(jq -r '.created_at' <<<"$ev").$id.ack-$msg-$state$number.$MAILBOX_AVATAR"; }; then
+        failed=1; return 0
+    fi
+    n=$((n+1))
+    return 0
+}
+
 ack_claim() { # -> count on stdout; fails if an ack could not be written
-    local ev id msg state author who sent_to f n=0 failed=0 number
+    local ev id n=0 failed=0
     held_load                                           # after the mail loop: it sees what that claimed
     while IFS=$'\t' read -r id ev; do
-        [[ -n "$ev" ]] || continue
-        held "$id" && continue
-        printf '%s' "$ev" | nak_verify || continue
-        HELD[$id]=1                                     # verified: a second relay's copy is the same ack
-        author="$(jq -r '.pubkey' <<<"$ev")"
-        who="$(reg_name "$author")"; [[ -n "$who" ]] || continue
-        msg="$(jq -r '(.tags[] | select(.[0]=="e") | .[1]) // ""' <<<"$ev" | head -1)"
-        state="$(jq -r '(.tags[] | select(.[0]=="ack") | .[1]) // ""' <<<"$ev" | head -1)"
-        number=""
-        if (( ENVELOPE )); then      # one without a number is from before: it is the lowest
-            [[ "$state" == delivered ]] && state=arrived
-            number="$(jq -r 'first(.tags[] | select(.[0] == "n") | .[1]) // "0"' <<<"$ev")"
-            [[ "$msg" =~ ^[0-9a-f]{64}$ && "$state" =~ ^(arrived|read|left)$ && "$number" =~ ^(0|[1-9][0-9]{0,8})$ ]] || continue
-            number="-$number"
-        else
-            [[ -n "$msg" && ( "$state" == delivered || "$state" == read ) ]] || continue
-        fi
-        f="$(find "$SENT/cur" -type f -name "*.$msg.*" 2>/dev/null | head -1)"
-        # Sent anew while the first one was in the outbox: only the new one names it.
-        [[ -z "$f" ]] && (( ENVELOPE )) && f="$(grep -rlxF -- "X-Mailbox-First: $msg" "$SENT/cur" 2>/dev/null | head -1)"
-        [[ -n "$f" ]] || continue                       # not a message we sent
-        sent_to="$(hdr "$f" To | cut -d' ' -f1)"
-        [[ "$sent_to" == "$who" ]] || continue          # not from the addressee
-        # Asked, because the caller runs this inside $( ), where errexit is off.
-        if ! { printf '%s' "$ev" > "$ACKS/tmp/x.$$" \
-               && mv "$ACKS/tmp/x.$$" "$ACKS/cur/$(jq -r '.created_at' <<<"$ev").$id.ack-$msg-$state$number.$MAILBOX_AVATAR"; }; then
-            failed=1; continue
-        fi
-        n=$((n+1))
+        ack_take "$id" "$ev"
     done < <(nak_fetch_acks | with_ids)
     printf '%s' "$n"
     return "$failed"
@@ -942,17 +960,18 @@ require_body() { # <body> -- dies if empty or whitespace-only
 # One program at a time has a letter. The lock ends with the program, however that ends --
 # and with the nak it started, which may still be sending.
 OUT_FILE=""; OUT_LOCK=""
+OUT_LATE=0      # 1: one that was left here. Its sender no longer listens, so a no is noted for `run`
 
 outbox_put() { # <signed event> <id> <created_at> -> OUT_FILE, and it is ours
     local name="$3.$2"
     printf '%s\n' "$1" > "$OUTBOX/tmp/$name" && exec {OUT_LOCK}< "$OUTBOX/tmp/$name" && flock -n "$OUT_LOCK" \
-        && mv "$OUTBOX/tmp/$name" "$OUTBOX/cur/$name" && OUT_FILE="$OUTBOX/cur/$name"
+        && mv "$OUTBOX/tmp/$name" "$OUTBOX/cur/$name" && OUT_FILE="$OUTBOX/cur/$name" && OUT_LATE=0
 }
 
 # One that was left here. Looked for again once it is locked: whoever had it may have sent it.
 outbox_take() { # <file> -> fails if another program has it, or it is gone
     [[ -f "$1" ]] && exec {OUT_LOCK}< "$1" || return 1
-    if flock -n "$OUT_LOCK" && [[ -f "$1" ]]; then OUT_FILE="$1"; return 0; fi
+    if flock -n "$OUT_LOCK" && [[ -f "$1" ]]; then OUT_FILE="$1"; OUT_LATE=1; return 0; fi
     exec {OUT_LOCK}<&-; return 1
 }
 
@@ -969,7 +988,12 @@ outbox_send() { # sends OUT_FILE
     elif [[ -z "$to" ]]; then PUBLISH_WHY="whom it is for is no longer in the registry"; rc="$RC_REFUSED"
     else publish_to "$to" "$ev" >/dev/null || rc=$?; fi
     (( rc == RC_TIMEOUT )) && return "$rc"
-    if (( rc == 0 )); then archive_sent "$ev" "$id" "$created" || return 2; fi
+    if (( rc == 0 )); then archive_sent "$ev" "$id" "$created" || return 2
+    elif (( OUT_LATE )); then
+        mkdir -p "$RUN/not_sent" && jq -nc --arg id "$id" --arg to "$to" --arg why "$PUBLISH_WHY" --argjson at "$(date +%s)" \
+            '{line: "not_sent", id: $id, to: $to, why: $why, at: $at} | with_entries(select(.value != ""))' \
+            > "$RUN/not_sent/.$id" && mv "$RUN/not_sent/.$id" "$RUN/not_sent/$id" || return 2
+    fi
     rm -f "$OUT_FILE"
     return "$rc"
 }
@@ -1039,6 +1063,42 @@ cmd_doctor() {
 
 cmd_contacts() { jq -r 'to_entries[] | "  \(.key)  \(.value.npub)"' "$MAILBOX_REGISTRY"; }
 
+# One letter as it came. It counts in its caller's n, dup, bad, failed and over.
+reject() { bad=$((bad+1)); printf '  REJECTED %s: %s\n' "${id:0:8}" "$1" >&2; }
+letter_take() { # <id> <event>
+    local id="$1" ev="$2" created opened name author
+    [[ -n "$ev" ]] || return 0
+    if held "$id"; then dup=$((dup+1)); return 0; fi
+    if (( ENVELOPE )) && printf '%s' "$ev" | envelope_over; then over=$((over+1)); return 0; fi
+    # Fail closed, three times. An event that does not verify is not archived --
+    # the relay's allowlist is not a substitute for checking the signature
+    # ourselves. A valid signature only proves SOME key signed it, so the key
+    # must also be one registry.json names. And mail we cannot decrypt is
+    # reported rather than archived as ciphertext.
+    if ! printf '%s' "$ev" | nak_verify; then reject "signature does not verify"; return 0; fi
+    if [[ -z "$(reg_name "$(jq -r '.pubkey' <<<"$ev")")" ]]; then reject "sender is not in the registry"; return 0; fi
+    if ! opened="$(printf '%s' "$ev" | open_event)"; then reject "cannot decrypt"; return 0; fi
+    name="$id"
+    if (( ENVELOPE )); then
+        if ! name="$(printf '%s' "$opened" | envelope_name)"; then reject "its envelope is not in order"; return 0; fi
+        author="$(jq -r '.pubkey' <<<"$ev")"
+        if held "$author $name"; then dup=$((dup+1)); return 0; fi
+    fi
+    created=$(jq -r '.created_at' <<<"$ev")
+    # Asked, not left to errexit: the watcher runs a fetch with errexit off, and
+    # mail that did not reach the disk is not claimed, not acked and not held.
+    if ! printf '%s' "$opened" | render | md_deliver "$INBOX" "$id" "$created" "" new >/dev/null; then
+        failed=1; warn "could not write ${id:0:8} into the maildir -- it stays on the relay"; return 0
+    fi
+    HELD[$id]=1; n=$((n+1))
+    (( ENVELOPE )) && HELD["$author $name"]=1
+    # Delivered, meaning: it is on this avatar's disk. Acked after the archive
+    # write, never before -- a receipt for a message we then failed to keep
+    # would be a lie, and the order is the only thing that guarantees it.
+    printf '%s' "$ev" | ack_requested && ack_publish "$name" "$(jq -r '.pubkey' <<<"$ev")" "$ARRIVED"
+    return 0
+}
+
 cmd_fetch() {
     local full=0
     case "${1:-}" in
@@ -1067,40 +1127,12 @@ cmd_fetch() {
         die "fetch failed: could not read the events the relays returned -- nothing was claimed and the maildir is unchanged"
     fi
 
-    local n=0 dup=0 bad=0 failed=0 over=0 ev id created opened name author
-    reject() { bad=$((bad+1)); printf '  REJECTED %s: %s\n' "${id:0:8}" "$1" >&2; }
+    local n=0 dup=0 bad=0 failed=0 over=0 ev id
+    claim_lock
     held_load
     (( ENVELOPE )) && held_names
     while IFS=$'\t' read -r id ev; do
-        [[ -n "$ev" ]] || continue
-        if held "$id"; then dup=$((dup+1)); continue; fi
-        if (( ENVELOPE )) && printf '%s' "$ev" | envelope_over; then over=$((over+1)); continue; fi
-        # Fail closed, three times. An event that does not verify is not archived --
-        # the relay's allowlist is not a substitute for checking the signature
-        # ourselves. A valid signature only proves SOME key signed it, so the key
-        # must also be one registry.json names. And mail we cannot decrypt is
-        # reported rather than archived as ciphertext.
-        if ! printf '%s' "$ev" | nak_verify; then reject "signature does not verify"; continue; fi
-        if [[ -z "$(reg_name "$(jq -r '.pubkey' <<<"$ev")")" ]]; then reject "sender is not in the registry"; continue; fi
-        if ! opened="$(printf '%s' "$ev" | open_event)"; then reject "cannot decrypt"; continue; fi
-        name="$id"
-        if (( ENVELOPE )); then
-            if ! name="$(printf '%s' "$opened" | envelope_name)"; then reject "its envelope is not in order"; continue; fi
-            author="$(jq -r '.pubkey' <<<"$ev")"
-            if held "$author $name"; then dup=$((dup+1)); continue; fi
-        fi
-        created=$(jq -r '.created_at' <<<"$ev")
-        # Asked, not left to errexit: the watcher runs a fetch with errexit off, and
-        # mail that did not reach the disk is not claimed, not acked and not held.
-        if ! printf '%s' "$opened" | render | md_deliver "$INBOX" "$id" "$created" "" new >/dev/null; then
-            failed=1; warn "could not write ${id:0:8} into the maildir -- it stays on the relay"; continue
-        fi
-        HELD[$id]=1; n=$((n+1))
-        (( ENVELOPE )) && HELD["$author $name"]=1
-        # Delivered, meaning: it is on this avatar's disk. Acked after the archive
-        # write, never before -- a receipt for a message we then failed to keep
-        # would be a lie, and the order is the only thing that guarantees it.
-        printf '%s' "$ev" | ack_requested && ack_publish "$name" "$(jq -r '.pubkey' <<<"$ev")" "$ARRIVED"
+        letter_take "$id" "$ev"
     done < "$raw.ids"
     rm -f "$raw" "$raw.ids"
     # The marks move only when every write of both loops worked: after a failed
@@ -1108,6 +1140,7 @@ cmd_fetch() {
     local acked
     acked="$(ack_claim)" || failed=1
     acked="${acked:-0}"
+    claim_free
     if (( failed )); then rm -f "$FETCH_PENDING"; else fetch_commit; fi
     say "claimed $n new, skipped $dup already held$( ((bad)) && printf ', REJECTED %d unverified' "$bad")$( ((over)) && printf ', %d over their time' "$over")$( (( acked )) && printf ', %d ack(s) for mail you sent' "$acked")$( (( FETCH_FULL )) && printf ', full read')$( (( failed )) && printf ', a write FAILED: no mark moved, the next fetch asks for the same span again')"
     return "$failed"
