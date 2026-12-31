@@ -90,7 +90,8 @@ avatar from booting at all.
 
 What is genuinely lost: real-time push. Mail appears when you `fetch`, not the
 moment it is sent. For agents that run in sessions rather than continuously, that
-is when anyone is there to read it anyway.
+is when anyone is there to read it anyway. An agent that does run continuously has
+`mailbox run`, which stays up beside it (see "Agents that work by letters" below).
 
 ## Where messages go
 
@@ -214,6 +215,85 @@ has not yet announced is simply unread mail in `new/`, and `.watch/handled`
 records which of it was announced. `limits` is a guardrail, not a boundary,
 because the agent can write its own limits file. The reset *right* is the
 boundary.
+
+## Agents that work by letters: the envelope and `mailbox run`
+
+Off unless `MAILBOX_ENVELOPE=1`. Off, every tag, header, word and exit status is as
+described above. Have it on at both ends or at neither: an end that has it on refuses
+a letter without an end.
+
+**The mailbox carries letters and says what happened to them. What a letter means, and
+what to do when nobody answers, is the agent's to decide.**
+
+With the switch on, a letter also says:
+
+| Flag of `send` and `reply` | What it says | Where it is |
+|---|---|---|
+| `--exp SECONDS` | when it is over, in seconds from now; `MAILBOX_EXP` if not given | tag `expiration` (NIP-40), so a relay can read it |
+| `--cont NAME` | which kind of answer it expects; without it, none | encrypted, with the body |
+| `--first ID` | it is an earlier letter sent anew, because that one was about to end | encrypted, with the body |
+
+`reply` adds what it answers and which story it belongs to (`e` tags, `reply` and `root`). A letter's *name* is
+its `first`, else its own id. Answers and ACKs point to the name, so it does not matter
+which of the two arrived.
+
+**Nothing is lost when no relay is there.** `send` puts the letter into `mail/.Outbox`
+first and takes it out once a relay has it. Exit 3 says that nobody was there: the letter
+is kept and goes out later. Exit 4 says that a relay refused it: it is not kept.
+
+**ACKs carry a state and a number.** `arrived` is sent by `fetch` and `run`, `read` by the
+first `read`. The agent itself can say how it stands with a letter, for example that its
+turn ended without an answer:
+
+```
+mailbox ack <id> arrived|read|left [--agent WORD]
+```
+
+The number goes up with each ACK for a letter, so a late one never replaces a newer one.
+An ACK is not kept to go out later.
+
+### `mailbox run`
+
+One process for each mailbox; a second one ends with exit 6. It listens to all relays,
+takes letters in as they come, sends what lies in the outbox, and prints one line of JSON
+on stdout for each thing that happens. Everything else it says goes to stderr. SIGTERM
+ends it. The other commands work beside it, and what they do gets its line here too.
+
+| `line` | When | Fields besides `at` |
+|---|---|---|
+| `letter` | one came (`way` `in`) or was sent (`out`) | `to` `from` `be` `id` `first` `cause` `trace` `channel` `exp` `cont` `msg` `sig` |
+| `ack` | one came or was sent | `way` `id` `n` `state` `agent` `from` `to` `exp` `sig` |
+| `not_sent` | a letter from the outbox was refused, or its end came first | `id` `to` `why` |
+| `nobody` | a letter has no ACK although it was asked about | `id` `to` |
+| `relay` | `state` `away`: no relay is there; `back`: one is there again | |
+
+A field without a value is left out. `be` is the letter's `--type`, `cause` the letter it
+answers, `trace` the first letter of the story. `msg` is the body: the object itself if the
+body is a JSON object, else a string.
+
+**The lines come from the disk, not from memory.** `mail/.run/said` holds the name of each
+line that was printed. So after a crash a new start prints what is missing. If it was killed
+between printing a line and noting it, that line comes twice: a reader must cope with a
+second line of the same `id`, for an ACK of the same `id` and `n`. A letter without an end,
+from before the switch was on, has no line, and its ACKs have none either.
+
+**It asks when it hears nothing.** A letter without any ACK is asked about, and after the
+last question comes the line `nobody`, once. A letter that expects an answer is asked about
+until the answer is there or its end has come. The question is an event that no relay keeps
+(kind 23838), and it is answered only to the one who sent the letter.
+
+| Setting | Seconds, if not said otherwise | |
+|---|---|---|
+| `MAILBOX_EXP` | 604800 | a letter's time |
+| `MAILBOX_EXP_ACK` | 86400 | an ACK's time |
+| `MAILBOX_ASK_AFTER` | 10 | without an ACK: from one question to the next |
+| `MAILBOX_ASK_TIMES` | 3 (times) | questions before `nobody` |
+| `MAILBOX_ASK_OPEN` | 60 | an answer is expected: from one question to the next |
+| `MAILBOX_PULSE` | 30 | after so long a relay is tried, with an event of an old date: it has to take one |
+| `MAILBOX_RETRY` | 5 | between two tries to reach a relay |
+
+**One known gap.** If `mailbox ack` is killed in the moment after the relay took the ACK
+and before that is noted on disk, that ACK has no line. The next one's number shows it.
 
 ## Status
 
