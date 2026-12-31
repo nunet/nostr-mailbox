@@ -242,7 +242,8 @@ first and takes it out once a relay has it. Exit 7 says that the letter is kept,
 nobody was there or it could not be archived: `mailbox run` sends it as soon as it can, so
 do not send it again. Exit 4 says that a relay refused it: it is not kept.
 Only `run` sends a kept letter later. Where none is at work, the letter lies there until
-one is started, and `send` says so.
+one is started, and `send` says so. The ACK of the one it is for takes it out as well: a relay
+has it then, whatever it answered, and `fetch` or `run` archives it.
 
 `mailbox list --all` shows what is kept: `not sent yet`, or `not archived` when a relay has
 it and only the copy in `.Sent` is missing. That one is not sent again, only archived.

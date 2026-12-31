@@ -309,7 +309,8 @@ routes_to() { # <registry-name> -> relay URLs, one per line
 
 # Default, then the next one, then the next: the first relay that takes it ends the
 # send. No broadcast -- one copy on one relay the recipient reads is delivery.
-# SILENT: within one round of `run`'s outbox, the relays that did not answer a letter before this one.
+# SILENT: within one round of `run`, over its letters and its questions, the relays that were not there for one before.
+# nak gives up by itself, after some 4 s, on one that takes the connection and says nothing: "failed to connect".
 declare -A SILENT=()
 publish_to() { # <registry-name> <signed-event> -> the URL that took it
     # rc: RC_TIMEOUT if every relay timed out, RC_REFUSED if any refused or was
@@ -337,6 +338,7 @@ publish_to() { # <registry-name> <signed-event> -> the URL that took it
         elif (( ENVELOPE )) && ! relay_says_no "$err"; then
             warn "relay $url could not be reached or cannot take it now (nak exit $rc)$(nak_why "$err")"
             PUBLISH_WHY+="${PUBLISH_WHY:+; }$url$(nak_why "$err")"; away=1
+            [[ -z "${SILENT[round]:-}" || "$err" != *"failed to connect"* ]] || SILENT[$url]=1
         else
             warn "relay $url refused it or could not be reached (nak exit $rc)$(nak_why "$err")"
             PUBLISH_WHY+="${PUBLISH_WHY:+; }$url$(nak_why "$err")"; out="$RC_REFUSED"
@@ -790,7 +792,7 @@ ack_state() { # <message-id> -> "" | delivered | read; with the envelope "" | ar
 # member could tick someone else's message, and a false "delivered" is worse
 # than none -- it is the sender believing a message landed when it did not.
 ack_take() { # <id> <event> ; counts in its caller's n and failed
-    local id="$1" ev="$2" msg state author who sent_to f number being=""
+    local id="$1" ev="$2" msg state author who sent_to f number being="" rc
     [[ -n "$ev" ]] || return 0
     held "$id" && return 0
     printf '%s' "$ev" | nak_verify || return 0
@@ -813,7 +815,18 @@ ack_take() { # <id> <event> ; counts in its caller's n and failed
     f="$(find "$SENT/cur" -type f -name "*.$msg.*" 2>/dev/null | head -1)"
     # Sent anew while the first one was in the outbox: only the new one names it.
     [[ -z "$f" ]] && (( ENVELOPE )) && f="$(grep -rlxF -- "X-Mailbox-First: $msg" "$SENT/cur" 2>/dev/null | head -1)"
-    if [[ -z "$f" ]]; then                          # not a message we sent, or its ACK was faster than our archive
+    # Its addressee's ACK proves that a relay has it, whatever that relay said to us or did not: archived now.
+    if [[ -z "$f" && -n "$being" ]]; then
+        rc=0; jq -e --arg k "$author" 'any(.tags[]; .[0] == "p" and .[1] == $k)' "$being" >/dev/null 2>&1 || rc=$?
+        (( rc != 1 )) || return 0                   # not from the addressee
+        if (( rc == 0 )) && outbox_take "$being"; then
+            if [[ "$OUT_FILE" != "$OUTBOX/took/"* ]] && mv "$OUT_FILE" "$OUTBOX/took/${OUT_FILE##*/}"; then OUT_FILE="$OUTBOX/took/${OUT_FILE##*/}"; fi
+            [[ "$OUT_FILE" != "$OUTBOX/took/"* ]] || outbox_send || true
+            exec {OUT_LOCK}<&-
+        fi
+        f="$(find "$SENT/cur" -type f -name "*.$msg.*" 2>/dev/null | head -1)"
+    fi
+    if [[ -z "$f" ]]; then                          # not a message we sent, or it is just being sent, or cannot be archived
         [[ -z "$being" ]] || { unset "HELD[$id]"; (( failed )) || failed=2; }
         return 0
     fi
@@ -1786,7 +1799,7 @@ stream_read() { # <relay's number> <pid of its nak> ; events on stdin
         if (( rc == 0 )); then
             n=$((n+1)); name="$1.$2.$n"
             { printf '%s\n' "$part$line" > "$RUN/in/$name"; } 2>/dev/null || { how=anew
-                warn "what came from a relay cannot be written into $RUN/in; trying again"; rm -f "$RUN/in/$name"; break; }
+                warn "what came from a relay cannot be written into $RUN/in; trying again"; rm -f "$RUN/in/$name" 2>/dev/null; break; }
             printf '%s %s\n' "$1" "$name" 2>/dev/null >&"$WAKE" || break
             part=""
         elif (( rc > 128 )); then part+="$line"; kill -0 "$$" 2>/dev/null || break    # `run` was killed hard
@@ -2005,23 +2018,28 @@ run_asking() {
             due=$((last + MAILBOX_ASK_OPEN))
         else due=$((last + MAILBOX_ASK_AFTER)); fi
         if (( now < due )); then ASK_DUE[$name]=$((due < end ? due : end)); continue; fi        # its end can come first
+        (( turn )) || continue
         hex="$(jq -r --arg n "$to" '.[$n].pubkey_hex // empty' "$MAILBOX_REGISTRY")"
         # It counts only if a relay took the question.
         if [[ -n "$hex" ]] && ev="$(nak_sign -k "$KIND_PROBE" --tag "e=$name" --tag "p=$hex" -c "")" && publish_to "$to" "$ev" >/dev/null 2>&1; then
             [[ -n "${ACKED[$name]:-}" || -n "$said" ]] || count=$((count + 1))
             printf '%s %s %s\n' "$count" "$now" "$said" > "$RUN/asked/$name"
             ASK_DUE[$name]="$now"        # the next look works out when it is asked about again
-        else ASK_DUE[$name]=$((now + MAILBOX_RETRY)); run_doubt; fi
+        else run_later; run_doubt; fi
     done
 }
 
 # --- sending
 run_doubt() { local i; for i in "${!RELAY_URLS[@]}"; do HEARD[i]=0; done; }     # something could not be sent: try the relays now
+run_later() { printf -v OUT_NEXT '%(%s)T' -1; OUT_NEXT=$((OUT_NEXT + MAILBOX_RETRY)); }      # from now, not from when the round began
+run_round() { # letters and questions: one clock for both, and one try for both at a relay that is not there
+    local turn=$((now >= OUT_NEXT))
+    SILENT=([round]=1); run_outbox; run_asking; SILENT=()
+}
 run_outbox() {
     local f rc there=0
-    (( now >= OUT_NEXT )) || return 0
+    (( turn )) || return 0
     [[ " ${THERE[*]} " == *" 1 "* ]] && there=1 || OUT_NEXT=$((now + MAILBOX_RETRY))
-    SILENT=([round]=1)
     for f in "$OUTBOX"/{took,cur}/*; do
         [[ -f "$f" ]] || continue
         (( there )) || [[ "$f" == "$OUTBOX/took/"* ]] || envelope_over < "$f" || continue       # its copy and its end need no relay
@@ -2029,13 +2047,12 @@ run_outbox() {
         rc=0; outbox_send 2>/dev/null || rc=$?
         exec {OUT_LOCK}<&-
         (( rc == 0 || rc == RC_REFUSED )) && continue
-        printf -v OUT_NEXT '%(%s)T' -1; OUT_NEXT=$((OUT_NEXT + MAILBOX_RETRY))      # from now, not from when the round began
+        run_later
         (( rc != 2 )) || warn "${f##*.} went out or was refused, but that cannot be written down; trying again"
         (( rc == RC_TIMEOUT )) || continue
         run_doubt
         (( ${#RELAY_URLS[@]} > 1 )) || break
     done
-    SILENT=()
 }
 
 run_end() {
@@ -2093,7 +2110,7 @@ cmd_run() {
             if run_changed; then RUN_AGAIN=1; else RUN_AGAIN=0; fi
             run_look
         fi
-        run_registry; run_streams; run_outbox; run_asking; run_worked
+        run_registry; run_streams; run_round; run_worked
         files=()
         rc=0; IFS= read -r -t 1 -u "$WAKE" line || rc=$?
         run_time
