@@ -10,6 +10,8 @@
 #   mailbox send <avatar> --subject S [--type T [--task ID]] [--body-file F | body]
 #   mailbox reply <id> [--body-file F | body]   threaded reply
 #       with MAILBOX_ENVELOPE=1 both also take   [--cont NAME] [--exp SECONDS] [--first ID]
+#   mailbox ack <id> arrived|read|left [--agent WORD]   only with MAILBOX_ENVELOPE=1: tell
+#                                               its sender how it stands with a letter
 #   mailbox delete <id>                         unsend mail YOU sent (NIP-09)
 #   mailbox list --all                          ... and the ack state of what you sent
 #   mailbox wait [--timeout SEC]                fetch until new mail arrives; print it
@@ -22,7 +24,8 @@
 # not answer in time; 4 a relay refused or could not be reached; 5 `wait` saw no
 # mail before its timeout; 6 `watch` found another watcher running for this avatar.
 # With MAILBOX_ENVELOPE=1, of `send` and `reply`: 3 nobody was there to take the letter,
-# it is kept and goes out later; 4 a relay said no, it is not kept.
+# it is kept and goes out later; 4 a relay said no, it is not kept. Of `ack` the same, but
+# an ACK is never kept to go out later.
 #
 # WHICH RELAY
 #
@@ -351,12 +354,40 @@ nak_get() { # <event-id> -> the event from any relay that still serves it, or no
 # "+" is NIP-25's content for a positive reaction; the ack tag says WHICH of the
 # two facts this is. k records the kind reacted to, as NIP-25 asks. It is routed
 # like mail: to a relay the message's author reads.
-nak_ack() { # <message-id> <message-author-hex> <delivered|read>
-    local ev end=()
-    (( ENVELOPE )) && end=( --tag "expiration=$(( $(date +%s) + MAILBOX_EXP_ACK ))" )
-    ev="$(nak_sign -k "$KIND_ACK" --tag "e=$1" --tag "p=$2" --tag "k=$KIND_MESSAGE" \
-        --tag "ack=$3" "${end[@]}" -c "+")" || return 1
-    publish_to "$(reg_name "$2")" "$ev" >/dev/null
+nak_ack() { # <message-id> <message-author-hex> <word> [<how the agent stands>]
+    local ev file
+    if (( ENVELOPE )); then ev="$(ack_new "$@")" || return 1
+    else ev="$(ack_sign "$@")" || return 1; fi
+    publish_to "$(reg_name "$2")" "$ev" >/dev/null || return $?
+    if (( ENVELOPE )); then
+        file="$ACKS/out/$1-$(jq -r 'first(.tags[] | select(.[0] == "n"))[1]' <<<"$ev")"
+        mv "$file" "$file.sent"
+    fi
+}
+ack_sign() { # <message-id> <message-author-hex> <word> [<tag> ...] -> signed event
+    local tags=() tag
+    for tag in "${@:4}"; do tags+=( --tag "$tag" ); done
+    nak_sign -k "$KIND_ACK" --tag "e=$1" --tag "p=$2" --tag "k=$KIND_MESSAGE" --tag "ack=$3" "${tags[@]}" -c "+"
+}
+
+# With the envelope on, the ACKs of one letter are numbered, 1 the first: ACKs overtake
+# each other on the way, and clocks are not to be trusted for what came last. Each one lies
+# in .Acks/out as LETTER-N before it is sent (LETTER-N.sent once a relay took it), so the
+# numbers go on after a new start, and none is given twice: one program at a time.
+ack_new() ( # as nak_ack -> signed event, and it is on the disk
+    mkdir -p "$ACKS"/{tmp,out} && exec 9> "$ACKS/out/.lock" && flock -w 20 9 || exit 1
+    n=$(( $(ack_last "$1") + 1 ))
+    ev="$(ack_sign "$1" "$2" "$3" "n=$n" ${4:+"agent=$4"} "expiration=$(( $(date +%s) + MAILBOX_EXP_ACK ))")" || exit 1
+    printf '%s\n' "$ev" > "$ACKS/tmp/$1-$n" && mv "$ACKS/tmp/$1-$n" "$ACKS/out/$1-$n" || exit 1
+    printf '%s' "$ev"
+)
+ack_last() { # <message-id> -> the number of the last ACK we made for it; 0: none yet
+    local f n last=0
+    for f in "$ACKS/out/$1-"*; do
+        n="${f##*-}"; n="${n%.sent}"
+        if [[ "$n" =~ ^[0-9]+$ ]] && (( n > last )); then last="$n"; fi
+    done
+    printf '%s' "$last"
 }
 
 # Reads go to EVERY relay: mail waits on whichever one its sender reached. A relay
@@ -685,7 +716,8 @@ ack_requested() { # event JSON on stdin
     jq -e '.tags[] | select(.[0]=="ack" and .[1]=="request")' >/dev/null 2>&1
 }
 
-ack_publish() { # <message-id> <message-author-hex> <delivered|read>
+ARRIVED=delivered; (( ENVELOPE )) && ARRIVED=arrived      # what the first one says
+ack_publish() { # <message-id> <message-author-hex> <delivered|arrived|read>
     [[ "$2" == "$MY_HEX" ]] && return 0        # no receipts to ourselves
     # One summary line, quiet per relay as before; each relay's reason rides along
     # from publish_to's PUBLISH_WHY (cleared first: a failed signing never reaches it).
@@ -699,8 +731,15 @@ ack_publish() { # <message-id> <message-author-hex> <delivered|read>
 
 # What the sender knows about one message it sent. read outranks delivered: a
 # message that was read was necessarily delivered, and one tick is enough.
-ack_state() { # <message-id> -> "" | delivered | read
+# With the envelope on the highest number counts, whichever came last.
+ack_state() { # <message-id> -> "" | delivered | read; with the envelope "" | arrived | read | left
     local id="$1"
+    if (( ENVELOPE )); then      # CREATED.ID.ack-LETTER-WORD-N.AVATAR; from before the envelope: no N
+        find "$ACKS/cur" -type f -name "*.ack-$id-*" -printf '%f\n' 2>/dev/null | sort -n | awk -F. '
+            { split($3, part, "-"); if (word == "" || part[4] + 0 >= n) { n = part[4] + 0; word = part[3] } }
+            END { print (word == "delivered" ? "arrived" : word) }'
+        return
+    fi
     find "$ACKS/cur" -type f -name "*.ack-$id-read.*"      -print -quit 2>/dev/null | grep -q . && { echo read; return; }
     find "$ACKS/cur" -type f -name "*.ack-$id-delivered.*" -print -quit 2>/dev/null | grep -q . && { echo delivered; return; }
     echo ""
@@ -712,7 +751,7 @@ ack_state() { # <message-id> -> "" | delivered | read
 # member could tick someone else's message, and a false "delivered" is worse
 # than none -- it is the sender believing a message landed when it did not.
 ack_claim() { # -> count on stdout; fails if an ack could not be written
-    local ev id msg state author who sent_to f n=0 failed=0
+    local ev id msg state author who sent_to f n=0 failed=0 number
     held_load                                           # after the mail loop: it sees what that claimed
     while IFS=$'\t' read -r id ev; do
         [[ -n "$ev" ]] || continue
@@ -723,14 +762,24 @@ ack_claim() { # -> count on stdout; fails if an ack could not be written
         who="$(reg_name "$author")"; [[ -n "$who" ]] || continue
         msg="$(jq -r '(.tags[] | select(.[0]=="e") | .[1]) // ""' <<<"$ev" | head -1)"
         state="$(jq -r '(.tags[] | select(.[0]=="ack") | .[1]) // ""' <<<"$ev" | head -1)"
-        [[ -n "$msg" && ( "$state" == delivered || "$state" == read ) ]] || continue
+        number=""
+        if (( ENVELOPE )); then      # one without a number is from before: it is the lowest
+            [[ "$state" == delivered ]] && state=arrived
+            number="$(jq -r 'first(.tags[] | select(.[0] == "n") | .[1]) // "0"' <<<"$ev")"
+            [[ "$msg" =~ ^[0-9a-f]{64}$ && "$state" =~ ^(arrived|read|left)$ && "$number" =~ ^(0|[1-9][0-9]{0,8})$ ]] || continue
+            number="-$number"
+        else
+            [[ -n "$msg" && ( "$state" == delivered || "$state" == read ) ]] || continue
+        fi
         f="$(find "$SENT/cur" -type f -name "*.$msg.*" 2>/dev/null | head -1)"
+        # Sent anew while the first one was in the outbox: only the new one names it.
+        [[ -z "$f" ]] && (( ENVELOPE )) && f="$(grep -rlxF -- "X-Mailbox-First: $msg" "$SENT/cur" 2>/dev/null | head -1)"
         [[ -n "$f" ]] || continue                       # not a message we sent
         sent_to="$(hdr "$f" To | cut -d' ' -f1)"
         [[ "$sent_to" == "$who" ]] || continue          # not from the addressee
         # Asked, because the caller runs this inside $( ), where errexit is off.
         if ! { printf '%s' "$ev" > "$ACKS/tmp/x.$$" \
-               && mv "$ACKS/tmp/x.$$" "$ACKS/cur/$(jq -r '.created_at' <<<"$ev").$id.ack-$msg-$state.$MAILBOX_AVATAR"; }; then
+               && mv "$ACKS/tmp/x.$$" "$ACKS/cur/$(jq -r '.created_at' <<<"$ev").$id.ack-$msg-$state$number.$MAILBOX_AVATAR"; }; then
             failed=1; continue
         fi
         n=$((n+1))
@@ -1051,7 +1100,7 @@ cmd_fetch() {
         # Delivered, meaning: it is on this avatar's disk. Acked after the archive
         # write, never before -- a receipt for a message we then failed to keep
         # would be a lie, and the order is the only thing that guarantees it.
-        printf '%s' "$ev" | ack_requested && ack_publish "$name" "$(jq -r '.pubkey' <<<"$ev")" delivered
+        printf '%s' "$ev" | ack_requested && ack_publish "$name" "$(jq -r '.pubkey' <<<"$ev")" "$ARRIVED"
     done < "$raw.ids"
     rm -f "$raw" "$raw.ids"
     # The marks move only when every write of both loops worked: after a failed
@@ -1097,6 +1146,22 @@ cmd_list() {
 
 # Seen, without printing it and without a read receipt: for mail already handled
 # some other way. A receipt says the bytes were shown, and these were not.
+# For the agent beside us: only it knows that a turn has ended without an answer (`left`),
+# or how it stands. Which word is due when is its business; here nothing is decided.
+cmd_ack() {
+    local usage="usage: mailbox ack <id> arrived|read|left [--agent WORD]" f author rc=0
+    (( ENVELOPE )) || die "\`ack\` is there only with MAILBOX_ENVELOPE=1"
+    [[ $# == 2 || ( $# == 4 && "$3" == --agent ) ]] || die "$usage"
+    [[ "$2" =~ ^(arrived|read|left)$ ]] || die "$usage"
+    [[ $# == 2 || "$4" =~ ^[A-Za-z0-9_-]{1,32}$ ]] || die "--agent takes one word: letters, digits, _ and -"
+    f="$(md_find "$1")"; [[ -n "$f" ]] || die "no letter to us with id $1"
+    author="$(hdr "$f" X-Nostr-Pubkey)"
+    PUBLISH_WHY=""
+    nak_ack "$(name_of "$f")" "$author" "$2" "${4:-}" || rc=$?
+    (( rc == 0 )) || die_rc "$rc" "ACK NOT SENT${PUBLISH_WHY:+: $PUBLISH_WHY}"
+    say "told $(reg_name "$author"): $2${4:+, $4}  ($(name_of "$f"))"
+}
+
 cmd_mark_read() {
     local id f n=0
     if [[ "${1:-}" == --all ]]; then
@@ -1576,9 +1641,10 @@ case "${1:-doctor}" in
     reply)    shift; cmd_reply "$@"; exit "$SEND_RC" ;;
     delete)   shift; cmd_delete "$@" ;;
     mark-read) shift; cmd_mark_read "$@" ;;
+    ack)      shift; cmd_ack "$@" ;;
     wait)     shift; cmd_wait "$@" ;;
     watch)    shift; cmd_watch "$@" ;;
     team)     shift; cmd_team "$@" ;;
     -h|--help|help) sed -n '2,/^# WHICH RELAY/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' ;;
-    *) die "unknown command '$1' (doctor|contacts|fetch|list|read|mark-read|send|reply|delete|wait|watch|team)" ;;
+    *) die "unknown command '$1' (doctor|contacts|fetch|list|read|mark-read|ack|send|reply|delete|wait|watch|team)" ;;
 esac

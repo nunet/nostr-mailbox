@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # tests/envelope.sh -- MAILBOX_ENVELOPE=1: a letter says what it answers, which kind of
-# answer it expects and when it is over, the same letter counts once, and one that nobody
-# took is kept. Real relays.
+# answer it expects and when it is over, the same letter counts once, one that nobody took
+# is kept, and of its ACKs the highest number counts. Real relays.
 #
 #   GATED_RELAY=<nostr-relay>/relay/gated_relay.py [RELAY_PYTHON=python3] tests/envelope.sh [PART ...]
 #
 # Its parts need nothing of each other: each has relays and mailboxes of its own, and four
-# run side by side. PART: off, story, refused, once, names, order, kept, killed, no;
+# run side by side. PART: off, story, refused, once, names, order, kept, killed, no, acks;
 # without one, all.
 # SKIPS (exit 0, and says so) without GATED_RELAY, as two-relays.sh does.
 #
@@ -23,7 +23,7 @@ PY="${RELAY_PYTHON:-python3}"
 P1="${RELAY_TEST_PORT:-17480}"; P2=$((P1 + 1))     # a run of several parts takes two for each
 
 if [[ $# -ne 1 ]]; then
-    (( $# )) || set -- off story refused once names order kept killed no
+    (( $# )) || set -- off story refused once names order kept killed no acks
     out="$(mktemp -d)"; trap 'rm -rf "$out"' EXIT
     n=0; rc=0; declare -A PID
     for part; do
@@ -34,7 +34,7 @@ if [[ $# -ne 1 ]]; then
     (( rc )) && echo "NOT ALL GOOD" || echo "all parts good"
     exit "$rc"
 fi
-[[ "$1" =~ ^(off|story|refused|once|names|order|kept|killed|no)$ ]] || { echo "no part $1"; exit 2; }
+[[ "$1" =~ ^(off|story|refused|once|names|order|kept|killed|no|acks)$ ]] || { echo "no part $1"; exit 2; }
 ONE="ws://127.0.0.1:$P1"; TWO="ws://127.0.0.1:$P2"
 T="$(mktemp -d)"
 export HOME="$T/home"; mkdir -p "$HOME"   # nak keeps state in ~/.config/nak
@@ -208,7 +208,7 @@ check "then the first one: not again"                         "$(grep -q 'claime
 via="$ONE"; mb b read "$got" >/dev/null; answer="$(sent "$(mb b reply "$got" "a1")")"
 is    "an answer to one sent anew names the first one"        "$(tags "$(raw "$answer" "$ONE")" e)" "[[\"e\",\"$first\",\"\",\"root\"]]"
 mb a fetch >/dev/null
-check "its acks name the first one"                           "$([[ -n "$(find "$T/a/mail/.Acks/cur" -name "*.ack-$first-delivered.*")" && -n "$(find "$T/a/mail/.Acks/cur" -name "*.ack-$first-read.*")" ]]; echo $?)"
+check "its acks name the first one"                           "$([[ -n "$(find "$T/a/mail/.Acks/cur" -name "*.ack-$first-arrived-1.*")" && -n "$(find "$T/a/mail/.Acks/cur" -name "*.ack-$first-read-2.*")" ]]; echo $?)"
 check "a's list says read for the one sent anew"              "$(grep -qE "^  read +${third:0:8} " <<<"$(mb a list --all)"; echo $?)"
 later="$(sent "$(mb a send b --first "$first" "q1")")"; out="$(mb b fetch)"
 check "the first one held, one sent anew comes: not again"    "$([[ -n "$later" ]] && grep -q 'claimed 0 new, skipped' <<<"$out" && [[ -z "$(file b . "$later")" ]]; echo $?)"
@@ -374,6 +374,62 @@ is "not now: it could not look at the sign-in"                "$(says "$who auth
 envelope=""; via="$NOBODY"; out="$(mb c send b --subject s "text"; echo "exit $?")"
 is    "off: nobody there is said as before"                   "$out" "$(program="$BEFORE" mb c send b --subject s "text"; echo "exit $?")"
 check "  exit 4, and there is no outbox"                      "$([[ "$out" == *"exit 4" && -d "$T/c/mail" && ! -e "$T/c/mail/.Outbox" ]]; echo $?)"
+}
+
+# --- the ACKs -------------------------------------------------------------------------------------------
+part_acks() {
+on_relay() { local got    # <letter's id> -> [number, word, how the agent stands] of each ACK that lies there for it
+    for _ in 1 2 3; do    # now and then nak does not sign in
+        got="$(NOSTR_SECRET_KEY="${K[a]}" timeout 15 nak req --auth -k 7 --tag "e=$1" "$ONE" </dev/null 2>/dev/null)"; [[ -n "$got" ]] && break; done
+    jq -sc 'map(.tags | map({(.[0]): .[1]}) | add | [(.n | tonumber? // .), .ack, .agent]) | sort' <<<"$got"; }
+forge() { local n=(); [[ -n "$4" ]] && n=( --tag "n=$4" )    # <by> <letter's id> <word> <number or nothing>: made later than all others
+    for _ in 1 2 3; do
+        NOSTR_SECRET_KEY="${K[$1]}" timeout 15 nak event --auth --created-at "$(( $(date +%s) + 5 ))" -k 7 --tag "e=$2" --tag "p=${P[a]}" --tag "k=3838" \
+            --tag "ack=$3" "${n[@]}" -c "+" "$ONE" </dev/null >/dev/null 2>&1 && return 0; done
+    return 1; }
+state() { local lie i name="${2:-$1}"; lie="$(on_relay "$name" | jq length)"    # a fetches until it has what lies there: now and then nak does not sign in
+    for i in 1 2 3; do mb a fetch >/dev/null; (( $(find "$T/a/mail/.Acks/cur" -name "*.ack-$name-*" | wc -l) >= lie )) && break; done
+    mb a list --all | awk -v id="${1:0:8}" '$2 == id { print $1 }'; }    # <letter's id> [the first one's] -> what a knows
+
+one="$(sent "$(mb a send b --cont ANSWER "a question")")"; mb b fetch >/dev/null
+is    "it has arrived"                                        "$(state "$one")" arrived
+mb b read "$one" >/dev/null; mb b read "$one" >/dev/null
+is    "it is read"                                            "$(state "$one")" read
+out="$(mb b ack "${one:0:8}" left --agent free)"; rc=$?
+check "the command tells its sender"                          "$([[ "$rc" == 0 && "$out" == *"told a: left, free  ($one)"* ]]; echo $?)"
+is    "  who knows it"                                        "$(state "$one")" left
+is    "each has the next number, a second read sends none"    "$(on_relay "$one")" '[[1,"arrived",null],[2,"read",null],[3,"left","free"]]'
+forge b "$one" arrived 2; rc=$?
+is    "a lower number that comes later does not count"        "$rc $(state "$one")" "0 left"
+forge c "$one" read 9; rc=$?
+is    "one from somebody it did not go to does not count"     "$rc $(state "$one")" "0 left"
+forge b "$one" read 9x && forge b "$one" read 9999999999 && forge b "$one" gone 9; rc=$?
+is    "nor a number that is none, nor a word that is none"    "$rc $(state "$one")" "0 left"
+two="$(sent "$(mb a send b "text")")"; forge b "$two" delivered ""; rc=$?
+is    "one from before, delivered: it has arrived"            "$rc $(state "$two")" "0 arrived"
+envelope=""; four="$(sent "$(mb a send b --subject four "text")")"; mb b fetch >/dev/null; state "$four" >/dev/null; envelope=1
+is    "  also one that was fetched before the switch was on"  "$(mb a list --all | awk -v id="${four:0:8}" '$2 == id { print $1 }')" arrived
+
+three="$(sent "$(mb a send b "text")")"; mb b fetch >/dev/null
+( for word in arrived read left; do mb b ack "$three" "$word" >/dev/null & done; wait )
+is    "three at the same time: no number twice"               "$(on_relay "$three" | jq -c 'map(.[0])')" "[1,2,3,4]"
+via="$NOBODY"; out="$(mb b ack "$three" read)"; rc=$?; via="$ONE"
+check "nobody there: exit 3, and it says so"                  "$([[ "$rc" == 3 && "$out" == *"ACK NOT SENT: "* ]]; echo $?)"
+mb b ack "$three" left --agent busy >/dev/null
+is    "  its number is not given again"                       "$(on_relay "$three" | jq -c '[map(.[0]), .[-1]]')" '[[1,2,3,4,6],[6,"left","busy"]]'
+is    "  and the disk says which ones a relay took"            "$(cd "$T/b/mail/.Acks/out" && printf '%s\n' "$three"-* | cut -d- -f2 | sort -n | xargs)" "1.sent 2.sent 3.sent 4.sent 5 6.sent"
+
+via="$NOBODY"; first="$(kept "$(mb a send b "text")")"; via="$ONE"
+anew="$(sent "$(mb a send b --first "$first" "text")")"; mb b fetch >/dev/null; mb b ack "$anew" left >/dev/null
+is    "for one sent anew they name the first one"             "$(on_relay "$first")" '[[1,"arrived",null],[2,"left",null]]'
+is    "  and its sender knows it, the first one still unsent"  "$(state "$anew" "$first")" left
+
+no() { local out rc; out="$(mb "$@")"; rc=$?; [[ "$rc" == 1 && "$out" == *"$words"* ]]; }    # words=... <who> <arguments>: refused, and why
+check "another word is refused"                               "$(words="usage: mailbox ack" no b ack "$three" gone; echo $?)"
+check "  two words for the agent too"                         "$(words="--agent takes one word" no b ack "$three" left --agent "very busy"; echo $?)"
+check "  a letter that we sent too"                           "$(words="no letter to us" no a ack "$three" read; echo $?)"
+envelope=""
+check "  and all with the switch off"                         "$(words="only with MAILBOX_ENVELOPE=1" no b ack "$three" read; echo $?)"
 }
 
 "part_$1"
