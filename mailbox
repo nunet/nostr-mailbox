@@ -651,7 +651,7 @@ claim_free() { [[ -n "$CLAIM" ]] || return 0; exec {CLAIM}>&-; CLAIM=""; }
 
 md_init() {
     mkdir -p "$INBOX"/{tmp,new,cur} "$SENT"/{tmp,new,cur} "$ACKS"/{tmp,cur}
-    if (( ENVELOPE )); then mkdir -p "$OUTBOX"/{tmp,cur}; fi
+    if (( ENVELOPE )); then mkdir -p "$OUTBOX"/{tmp,cur,took}; fi
 }
 
 # A message is already claimed if any file names its event id. The archive is the
@@ -809,7 +809,7 @@ ack_take() { # <id> <event> ; counts in its caller's n and failed
         [[ -n "$msg" && ( "$state" == delivered || "$state" == read ) ]] || return 0
     fi
     # The outbox first: between two looks the letter can be archived and taken out there.
-    (( ! ENVELOPE )) || being="$(compgen -G "$OUTBOX/cur/*.$msg" || true)"
+    (( ! ENVELOPE )) || being="$(compgen -G "$OUTBOX/*/*.$msg" || true)"
     f="$(find "$SENT/cur" -type f -name "*.$msg.*" 2>/dev/null | head -1)"
     # Sent anew while the first one was in the outbox: only the new one names it.
     [[ -z "$f" ]] && (( ENVELOPE )) && f="$(grep -rlxF -- "X-Mailbox-First: $msg" "$SENT/cur" 2>/dev/null | head -1)"
@@ -989,6 +989,9 @@ require_body() { # <body> -- dies if empty or whitespace-only
 # program is killed on the way. What is left here goes out later as the same event under
 # the same id; a relay that had it already says "duplicate", and that is an OK too.
 #
+# cur: still to be sent. took: a relay has it, only its copy in .Sent is missing. Such a letter
+# is not sent again, and nobody says of it that it was not sent.
+#
 # One program at a time has a letter. The lock ends with the program, however that ends --
 # and with the nak it started, which may still be sending.
 OUT_FILE=""; OUT_LOCK=""
@@ -1008,6 +1011,12 @@ outbox_take() { # <file> -> fails if another program has it, or it is gone
     exec {OUT_LOCK}<&-; return 1
 }
 
+run_there() { # is a `mailbox run` at work on this mailbox?
+    local lock rc=0
+    [[ -f "$RUN/lock" ]] && exec {lock}< "$RUN/lock" || return 1
+    flock -n -s "$lock" && rc=1; exec {lock}<&-; return "$rc"
+}
+
 # Archived first and only then out of the outbox: killed in between, it is sent once more,
 # and archived under the same name.
 outbox_send() { # sends OUT_FILE
@@ -1016,17 +1025,22 @@ outbox_send() { # sends OUT_FILE
     # read; one that was left here stays. Else it is gone, PUBLISH_WHY says why.
     # Gone only for a sure no: a jq that fails, or a registry that somebody is just writing,
     # says nothing about the letter, and it stays as if nobody was there.
-    local ev name="${OUT_FILE##*/}" id created to="" rc=0
+    local ev name="${OUT_FILE##*/}" id created to="" rc=0 took=0
+    [[ "$OUT_FILE" != "$OUTBOX/took/"* ]] || took=1
     created="${name%%.*}"; id="${name#*.}"
     jq -Rse --arg n "$name" '(try (fromjson | "\(.created_at).\(.id)") catch "") == $n' "$OUT_FILE" >/dev/null 2>&1 || rc=$?
     (( rc <= 1 )) && ev="$(tr -d '\000' < "$OUT_FILE")" || { PUBLISH_WHY="it cannot be read just now"; return "$RC_TIMEOUT"; }
-    if (( rc )); then PUBLISH_WHY="its file is damaged, the letter is lost"; rc="$RC_REFUSED"
+    if (( rc && took )); then warn "a relay took $id, but its file here is damaged: there is no copy of it"; rm -f "$OUT_FILE"; return 0
+    elif (( rc )); then PUBLISH_WHY="its file is damaged, the letter is lost"; rc="$RC_REFUSED"
+    elif (( took )); then :
     elif ! to="$(jq -er --slurpfile ev "$OUT_FILE" 'first($ev[0].tags[] | select(.[0] == "p"))[1] as $k
             | [to_entries[] | select(.value.pubkey_hex == $k) | .key][0] // ""' "$MAILBOX_REGISTRY" 2>/dev/null)"; then
         PUBLISH_WHY="the registry cannot be read just now"; return "$RC_TIMEOUT"
     elif printf '%s' "$ev" | envelope_over; then PUBLISH_WHY="its end came first"; rc="$RC_REFUSED"
     elif [[ -z "$to" ]]; then PUBLISH_WHY="whom it is for is no longer in the registry"; rc="$RC_REFUSED"
-    else publish_to "$to" "$ev" >/dev/null || rc=$?; fi
+    elif publish_to "$to" "$ev" >/dev/null; then
+        if mv "$OUT_FILE" "$OUTBOX/took/$name"; then OUT_FILE="$OUTBOX/took/$name"; fi       # else it is sent once more
+    else rc=$?; fi
     (( rc == RC_TIMEOUT || (rc == 1 && OUT_LATE) )) && return "$rc"
     if (( rc == 0 )); then archive_sent "$ev" "$id" "$created" || return 2
     elif (( OUT_LATE )); then
@@ -1211,12 +1225,13 @@ list_line() { # <archived file> -> one line: state, short id, who, [type], subje
 }
 
 cmd_list() {
-    local dirs=("$INBOX/new") all=0 f n=0 head id type
+    local dirs=("$INBOX/new") all=0 f n=0 head id type label
     [[ "${1:-}" == "--all" ]] && { dirs+=("$INBOX/cur" "$SENT/cur"); all=1; }
-    (( all && ENVELOPE )) && for f in "$OUTBOX/cur/"*; do
+    (( all && ENVELOPE )) && for f in "$OUTBOX"/{took,cur}/*; do
         [[ -f "$f" ]] || continue
+        [[ "$f" == "$OUTBOX/took/"* ]] && label="not archived" || label="not sent yet"
         head="$(open_event < "$f" | render | headers_of /dev/stdin)" || true; n=$((n+1)); id="${f##*.}"; type="$(hdr /dev/stdin X-Mailbox-Type <<<"$head")"
-        printf '  %-12s %s  %-30s %s%s\n' "not sent yet" "${id:0:8}" "to $(hdr /dev/stdin To <<<"$head" | cut -d' ' -f1)" "${type:+[$type] }" "$(hdr /dev/stdin Subject <<<"$head")"
+        printf '  %-12s %s  %-30s %s%s\n' "$label" "${id:0:8}" "to $(hdr /dev/stdin To <<<"$head" | cut -d' ' -f1)" "${type:+[$type] }" "$(hdr /dev/stdin Subject <<<"$head")"
     done
     while read -r f; do list_line "$f"; n=$((n+1)); done \
         < <(find "${dirs[@]}" -type f 2>/dev/null | sort -r)
@@ -1282,7 +1297,7 @@ cmd_read() {
 sent_heads() { # <id-or-prefix> -> its headers, or nothing
     local f was=""
     [[ "$1" =~ ^[0-9a-f]+$ ]] || return 0
-    f="$(find "$OUTBOX/cur" -type f -name "*.$1*" 2>/dev/null || true)"
+    f="$(find "$OUTBOX"/{cur,took} -type f -name "*.$1*" 2>/dev/null || true)"
     [[ -f "$f" ]] && was="$(open_event < "$f" | render | sed '/^$/,$d' || true)"
     if [[ -z "$was" ]]; then f="$(md_find "$1" sent)"; [[ -n "$f" ]] && was="$(sed '/^$/,$d' "$f")"; fi
     printf '%s' "$was"
@@ -1393,15 +1408,16 @@ cmd_send() {
     [[ "$id" =~ ^[0-9a-f]{64}$ && "$created" =~ ^[0-9]+$ ]] || die \
         "signing printed no event -- treat it as NOT SENT and retry; nothing was archived"
     # A relay's OK is the proof of sending, and nak exits non-zero without one.
-    local prc=0
+    local prc=0 idle=""
     if (( ENVELOPE )); then
         outbox_put "$ev" "$id" "$created" || die "NOT SENT: $OUTBOX cannot be written"
         outbox_send || prc=$?
+        case "$prc" in 2|"$RC_TIMEOUT") run_there || idle=". No \`mailbox run\` is at work here now: it has to be started for that" ;; esac
         case "$prc" in
             0) say "sent to $to  ($id)  via $PUBLISH_VIA" ;;
-            2) warn "a relay took the letter to $to  ($id), but it could not be archived -- it stays in $OUTBOX, and \`mailbox run\` archives it later. Do not send it again"
+            2) warn "a relay took the letter to $to  ($id), but it could not be archived -- it stays in $OUTBOX, and \`mailbox run\` archives it later. Do not send it again$idle"
                 SEND_RC="$RC_KEPT" ;;
-            "$RC_TIMEOUT") warn "NOT SENT YET: nobody was there to take the letter to $to  ($id) -- it is kept in $OUTBOX, and \`mailbox run\` tries it until $(date -u -d "@$end" +%FT%TZ). Do not send it again"
+            "$RC_TIMEOUT") warn "NOT SENT YET: nobody was there to take the letter to $to  ($id) -- it is kept in $OUTBOX, and \`mailbox run\` tries it until $(date -u -d "@$end" +%FT%TZ). Do not send it again$idle"
                 SEND_RC="$RC_KEPT" ;;
             "$RC_REFUSED") die_rc "$prc" "NOT SENT: refused, so it is not kept -- $PUBLISH_WHY" ;;
             *) die "NOT SENT: $PUBLISH_WHY" ;;
@@ -1439,24 +1455,37 @@ cmd_reply() {
 # delete-on-read. A relay may ignore NIP-09, so we ask it for the event
 # afterwards and say plainly if it is still there.
 cmd_delete() {
-    local id="${1:?usage: mailbox delete <event-id>}" f
-    if (( ENVELOPE )) && f="$(find "$OUTBOX/cur" -type f -name "*.$id" 2>/dev/null | head -1)" && [[ -n "$f" ]]; then
+    local id="${1:?usage: mailbox delete <event-id>}" f kept="" served word
+    if (( ENVELOPE )) && [[ "$id" =~ ^[0-9a-f]{8,63}$ ]]; then       # `list` prints the first 8; two that begin so: none is meant
+        f="$(find "$OUTBOX"/{cur,took} "$SENT/cur" -type f -name "*.$id*" 2>/dev/null | sed -E 's|.*/[0-9]+\.([0-9a-f]{64}).*|\1|' | sort -u)"
+        [[ ! "$f" =~ ^[0-9a-f]{64}$ ]] || id="$f"
+    fi
+    if (( ENVELOPE )) && f="$(find "$OUTBOX"/{cur,took} -type f -name "*.$id" 2>/dev/null | head -1)" && [[ -n "$f" ]]; then
         outbox_take "$f" || die "$id is just being sent -- look at it again in a moment"
-        rm -f "$OUT_FILE" || die "$OUT_FILE could not be removed -- nothing changed"
-        say "taken back $id -- it is no longer in the outbox. A relay that was asked and did not answer may have it all the same"
-        return 0
+        if [[ "$f" == "$OUTBOX/took/"* ]]; then outbox_send || kept="$OUT_FILE"       # a relay has it: archived now, if that can be
+        elif [[ -n "$(md_find "$id" sent)" ]]; then rm -f "$OUT_FILE"                 # archived, and killed before it left the outbox
+        else
+            word="a relay that was asked and did not answer may have it all the same"
+            if nak_delete "$id" >/dev/null && served="$(nak_get "$id" 2>/dev/null)"; then
+                [[ -z "$served" ]] || die "deletion requested, but the relay STILL SERVES $id -- it has not honoured NIP-09"
+                word="no relay serves it"
+            fi
+            rm -f "$OUT_FILE" || die "$OUT_FILE could not be removed -- it is still in the outbox"
+            say "taken back $id -- it is no longer in the outbox; $word"
+            return 0
+        fi
     fi
     f="$(find "$SENT/cur" -type f -name "*.$id.*" 2>/dev/null | head -1)"
-    [[ -n "$f" ]] || die "no sent message with id $id -- you can only unsend mail you sent (mailbox list --all)"
+    [[ -n "$f$kept" ]] || die "no sent message with id $id -- you can only unsend mail you sent (mailbox list --all)"
     nak_delete "$id" >/dev/null || die "the deletion request did not publish -- nothing changed"
     # An empty answer means gone only if the query itself succeeded: a relay that
     # could not be asked also answers with nothing, and must not read as success.
-    local served
     served="$(nak_get "$id" 2>/dev/null)" \
         || die "deletion requested, but the relay could not be asked whether it still serves $id -- unconfirmed; rerun mailbox delete"
     if [[ -n "$served" ]]; then
         die "deletion requested, but the relay STILL SERVES $id -- it has not honoured NIP-09"
     fi
+    if [[ -n "$kept" ]]; then say "unsent $id -- the relay no longer serves it; copies already fetched remain. It cannot be archived now and stays in $OUTBOX until it can"; return 0; fi
     # Maildir's T flag: trashed. The archive keeps the copy and records the unsend.
     local base target; base="$(basename "$f")"; target="$SENT/cur/${base%%:*}:2,ST"
     [[ "$f" -ef "$target" ]] || mv "$f" "$target"
@@ -1993,9 +2022,9 @@ run_outbox() {
     (( now >= OUT_NEXT )) || return 0
     [[ " ${THERE[*]} " == *" 1 "* ]] && there=1 || OUT_NEXT=$((now + MAILBOX_RETRY))
     SILENT=([round]=1)
-    for f in "$OUTBOX/cur/"*; do
+    for f in "$OUTBOX"/{took,cur}/*; do
         [[ -f "$f" ]] || continue
-        (( there )) || envelope_over < "$f" || continue       # its end needs no relay
+        (( there )) || [[ "$f" == "$OUTBOX/took/"* ]] || envelope_over < "$f" || continue       # its copy and its end need no relay
         outbox_take "$f" || continue
         rc=0; outbox_send 2>/dev/null || rc=$?
         exec {OUT_LOCK}<&-
@@ -2045,7 +2074,7 @@ cmd_run() {
     md_init
     mkdir -p "$RUN"/{not_sent,asked} "$ACKS/out"; printf '*\n' > "$RUN/.gitignore"
     exec 8> "$RUN/lock"
-    flock -n 8 || die_rc "$RC_LOCKED" "another \`mailbox run\` is running for $MAILBOX_AVATAR"
+    flock -w 1 8 || die_rc "$RC_LOCKED" "another \`mailbox run\` is running for $MAILBOX_AVATAR"
     exec 3>&1 1>&2                 # 3: the lines, and nothing else
     set +e
     trap 'exit 0' TERM INT HUP; trap 'exit 1' PIPE; trap run_end EXIT

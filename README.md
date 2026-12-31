@@ -241,7 +241,15 @@ which of the two arrived.
 first and takes it out once a relay has it. Exit 7 says that the letter is kept, because
 nobody was there or it could not be archived: `mailbox run` sends it as soon as it can, so
 do not send it again. Exit 4 says that a relay refused it: it is not kept.
-`mailbox list --all` shows what is kept, `mailbox delete ID` takes it back.
+Only `run` sends a kept letter later. Where none is at work, the letter lies there until
+one is started, and `send` says so.
+
+`mailbox list --all` shows what is kept: `not sent yet`, or `not archived` when a relay has
+it and only the copy in `.Sent` is missing. That one is not sent again, only archived.
+`mailbox delete ID` takes a kept letter back and asks the relays to delete it too, because
+one that did not answer in time may have it. If no relay can be asked, a letter `not sent
+yet` still leaves the outbox, and `delete` says that a relay may have it; for one that is
+`not archived` nothing changes, so ask again later.
 
 **ACKs carry a state and a number.** `arrived` is sent by `fetch` and `run`, `read` by the
 first `read`. The agent itself can say how it stands with a letter, for example that its
