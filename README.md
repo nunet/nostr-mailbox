@@ -260,8 +260,19 @@ tidies up there has to keep the highest one of each letter. Without it they begi
 
 One process for each mailbox; a second one ends with exit 6. It listens to all relays,
 takes letters in as they come, sends what lies in the outbox, and prints one line of JSON
-on stdout for each thing that happens. Everything else it says goes to stderr. SIGTERM
-ends it. The other commands work beside it, and what they do gets its line here too.
+on stdout for each thing that happens. Everything else it says goes to stderr. The other
+commands work beside it, and what they do gets its line here too.
+
+SIGTERM ends it. One that is just sending ends only after that: with a relay that does not
+answer, up to `MAILBOX_RELAY_TIMEOUT` (20 seconds) for each relay. Docker kills hard after 10
+seconds. Nothing is lost by it, the letter is still in the outbox; a longer
+`stop_grace_period` avoids it. After a hard kill outside a container, a new start can end
+with exit 6 for as long as that sending still hangs.
+
+When `registry.json` changes, everything is read anew, as `fetch` does it: mail from a
+sender who was unknown until then comes in now. A relay gives a limited number of events for
+one request (ours 5000), the newest first. If more than that wait for this mailbox, `run`
+does not see the oldest of them, and does not say so.
 
 One program at a time takes letters in. A `fetch` that waits for another one longer than
 `MAILBOX_RELAY_TIMEOUT` and 10 seconds ends with exit 6 and names the lock; `run` says so
@@ -272,7 +283,7 @@ on stderr and tries again. Nothing is lost by it: the letters are still on the r
 | `letter` | one came (`way` `in`) or was sent (`out`) | `to` `from` `be` `id` `first` `cause` `trace` `channel` `exp` `cont` `msg` `sig` |
 | `ack` | one came or was sent | `way` `id` `n` `state` `agent` `from` `to` `exp` `sig` |
 | `not_sent` | a letter from the outbox was refused, or its end came first | `id` `to` `why` |
-| `nobody` | a letter has no ACK although it was asked about | `id` `to` |
+| `nobody` | a letter has no ACK after the last question, or at its end | `id` `to` |
 | `relay` | `state` `away`: no relay is there; `back`: one is there again | |
 
 A field without a value is left out. `be` is the letter's `--type`, `cause` the letter it
@@ -286,9 +297,14 @@ second line of the same `id`, for an ACK of the same `id` and `n`. A letter with
 from before the switch was on, has no line, and its ACKs have none either.
 
 **It asks when it hears nothing.** A letter without any ACK is asked about, and after the
-last question comes the line `nobody`, once. A letter that expects an answer is asked about
-until the answer is there or its end has come. The question is an event that no relay keeps
-(kind 23838), and it is answered only to the one who sent the letter.
+last question comes the line `nobody`, once. If the letter's end comes before that, the line
+comes then. It does not come for a letter whose end came while no `run` was there. A letter
+that expects an answer is asked about until the answer is there or its end has come.
+
+The question is an event that no relay keeps (kind 23838), and it is answered only to the
+one who sent the letter. It counts only if a relay took it. Ours takes it whether somebody
+listens or not. A relay that refuses it when nobody listens (`nak serve` does) makes `run`
+ask again every `MAILBOX_RETRY` seconds, and `nobody` comes only at the letter's end.
 
 | Setting | Seconds, if not said otherwise | |
 |---|---|---|

@@ -7,7 +7,7 @@
 #
 # Its parts need nothing of each other: each has relays and mailboxes of its own, and four
 # run side by side. PART: off, story, refused, once, names, order, kept, killed, no, acks, run,
-# again, away, long, asks, mishap;
+# again, gaps, away, long, asks, mishap;
 # without one, all.
 # SKIPS (exit 0, and says so) without GATED_RELAY, as two-relays.sh does.
 #
@@ -24,7 +24,7 @@ PY="${RELAY_PYTHON:-python3}"
 P1="${RELAY_TEST_PORT:-17480}"; P2=$((P1 + 1))     # a run of several parts takes two for each
 
 if [[ $# -ne 1 ]]; then
-    (( $# )) || set -- off story refused once names order kept killed no acks run again away long asks mishap
+    (( $# )) || set -- off story refused once names order kept killed no acks run again gaps away long asks mishap
     out="$(mktemp -d)"; trap 'rm -rf "$out"' EXIT
     n=0; rc=0; declare -A PID
     for part; do
@@ -35,7 +35,7 @@ if [[ $# -ne 1 ]]; then
     (( rc )) && echo "NOT ALL GOOD" || echo "all parts good"
     exit "$rc"
 fi
-[[ "$1" =~ ^(off|story|refused|once|names|order|kept|killed|no|acks|run|again|away|long|asks|mishap)$ ]] || { echo "no part $1"; exit 2; }
+[[ "$1" =~ ^(off|story|refused|once|names|order|kept|killed|no|acks|run|again|gaps|away|long|asks|mishap)$ ]] || { echo "no part $1"; exit 2; }
 ONE="ws://127.0.0.1:$P1"; TWO="ws://127.0.0.1:$P2"
 T="$(mktemp -d)"
 export HOME="$T/home"; mkdir -p "$HOME"   # nak keeps state in ~/.config/nak
@@ -81,6 +81,7 @@ raw() { local n ev   # <id> <relay>: as it lies there. nak can miss the relay's 
         [[ -z "$ev" ]] || { printf '%s\n' "$ev"; return; }; done; }
 tags() { jq -c "[.tags[] | select(.[0] == \"$2\")]" <<<"$1"; }                # <event> <name>
 file() { find "$T/$1/mail/$2" -name tmp -prune -o -type f -name "*.$3.*" -print 2>/dev/null | head -1; } # <who> <"."|.Sent> <id>: one that is wholly there
+takes() { local _; for _ in 1 2 3 4 5; do mb "$1" fetch >/dev/null; [[ -z "$(file "$1" . "$2")" ]] || return 0; done; return 1; }   # <who> <id>: fetches until it is there. Now and then nak does not sign in
 top() { sed '/^$/q' "$1"; }                                                    # a file's headers
 has() { grep -qxF -- "$2" <<<"$(top "$1")"; }                                       # <file> <whole line>
 
@@ -537,8 +538,8 @@ twice() { # <who> -> how many lines came that were there already. Those of its r
 part_run() {
 check "with the switch off it is refused"                     "$(out="$(AVATAR_ROOT="$T/a" NOSTR_MAILBOX_NSEC="${K[a]}" NOSTR_MAILBOX_RELAY="$via" MAILBOX_ENVELOPE="" timeout 20 "$program" run 2>&1)"; rc=$?; [[ "$rc" == 1 && "$out" == *"only with MAILBOX_ENVELOPE=1"* ]]; echo $?)"
 big="$(jq -nc '{hello: ("x" * 6000), n: [1, null]}')"; plain=$'a word\n\nand another: {"no": '
-envelope=""; old="$(sent "$(mb a send b "from before")")"; mb b fetch >/dev/null; mb a fetch >/dev/null
-late="$(sent "$(mb a send b "its ACK comes late")")"; mb b fetch >/dev/null; envelope=1       # a has not fetched it: its `run` does
+envelope=""; old="$(sent "$(mb a send b "from before")")"; takes b "$old"; mb a fetch >/dev/null
+late="$(sent "$(mb a send b "its ACK comes late")")"; takes b "$late"; envelope=1       # a has not fetched it: its `run` does
 up b; one="$(sent "$(mb a send b --cont ANSWER "$big")")"; seen b '.line == "ack"'
 is    "a letter of more than 4096 bytes: its object whole"    "$(lines b '.line == "letter"' '[.way, .to, .from, .id, .trace, .channel, .cont, .msg]')" \
       "[\"in\",\"b\",\"a\",\"$one\",\"$one\",\"nostr\",\"ANSWER\",$big]"
@@ -558,7 +559,7 @@ forge b "$one" read 9 soon; rc=$?; seen a ".id == \"$one\" and .n == 9"
 is    "an ACK whose end is no number: its line, without it"   "$rc $(lines a ".id == \"$one\" and .n == 9" '[.way, .state, .exp]')" '0 ["in","read",null]'
 three="$(sent "$(mb a send b "[1, 2]")")"; seen b ".id == \"$three\""
 is    "JSON, but no object: it stays a text"                  "$(lines b ".id == \"$three\" and .line == \"letter\"" .msg)" '"[1, 2]"'
-is    "one from before the envelope: no line"                 "${#old} $(lines a ".id == \"$old\"" | wc -l) $(lines b ".id == \"$old\"" | wc -l)" "64 0 0"
+is    "one from before the envelope: no line"                 "$([[ -n "$(file b . "$old")" ]]; echo $?) $(lines a ".id == \"$old\"" | wc -l) $(lines b ".id == \"$old\"" | wc -l)" "0 0 0"
 noted a "got.$late-0"; mb b read "$late" >/dev/null; noted a "got.$late-1"; noted b "put.$late-1"
 is    "  nor for its ACKs that come only now"                 "$(grep -c -- "$late-[01]$" "$T/a/mail/.run/said") $(lines a ".id == \"$late\"" | wc -l) $(lines b ".id == \"$late\"" | wc -l)" "2 0 0"
 new="$(sent "$(mb a send c "to an older mailbox")")"; envelope=""; mb c fetch >/dev/null; envelope=1; noted a "got.$new-0"
@@ -646,6 +647,91 @@ down b; rc=$?; kill -0 "$holder" 2>/dev/null
 is    "  and SIGTERM ends it, the lock still held"            "$? $rc" "0 0"
 kill "$holder"; wait "$holder" 2>/dev/null; up b; seen b ".id == \"$eight\" and .line == \"ack\""
 is    "  then it is taken in, once"                           "$(lines b ".id == \"$eight\"" .line | xargs)" "letter ack"
+}
+
+# --- what once got lost, stood still or was tried without a pause -----------------------------------------------
+part_gaps() {
+real="$(command -v nak)"; words() { lines "$1" '.line == "relay"' .state | xargs; }      # <who> -> what it said of its relays
+told() { local _; for _ in $(seq 300); do grep -q -- "$2" "$T/$1.err" && return 0; sleep 0.1; done; return 1; }     # <who> <what>: waits until it says so on stderr
+registry() { jq "$2" "$T/$1/tools/nostr-mailbox/registry.json" > "$T/registry" && mv "$T/registry" "$T/$1/tools/nostr-mailbox/registry.json"; }   # <who> <change>
+up a; up b; zero="$(sent "$(mb a send b "before")")"; seen a ".id == \"$zero\" and .line == \"ack\""
+
+chmod a-w "$T/b/mail/.run/in"; one="$(sent "$(mb a send b "no room in .run/in")")"; told b "cannot be written into"
+before="$(lines b ".id == \"$one\"" .line)"; chmod u+w "$T/b/mail/.run/in"; seen b ".id == \"$one\" and .line == \"ack\""
+is    "no room for what comes out of a stream: it comes later" "$before|$(lines b ".id == \"$one\"" .line | xargs)|$(words b)" "|letter ack|"
+
+chmod a-w "$T/a/mail/.Acks/tmp"; two="$(sent "$(mb a send b "no room for its ACK")")"; told a "/\.Acks/tmp/x\."
+before="$(lines a ".id == \"$two\" and .line == \"ack\"" .line)"; chmod u+w "$T/a/mail/.Acks/tmp"; seen a ".id == \"$two\" and .line == \"ack\""
+is    "no room for an ACK: it comes later"                    "$before|$(lines a ".id == \"$two\"" .line | xargs)|$(words a)" "|letter ack|"
+
+# A relay has the letter, and `send` hears it only 8 s later: the ACK is there before the letter is in .Sent.
+mkdir "$T/slow"; cat > "$T/slow/nak" <<END
+#!/usr/bin/env bash
+"$real" "\$@"; rc=\$?
+[[ "\$1" == event && " \$* " == *" ws://"* ]] && sleep 8
+exit "\$rc"
+END
+chmod +x "$T/slow/nak"
+three="$(sent "$(PATH="$T/slow:$PATH" mb a send b "archived late")")"; after="$(date +%s)"; seen a ".id == \"$three\" and .line == \"ack\""
+acked="$(lines b ".id == \"$three\" and .line == \"ack\"" .at)"
+is    "an ACK that is faster than \`send\`: it has its line"  "$(( ${acked:-$after} < after )) $(lines a ".id == \"$three\"" .line | sort | xargs)" "1 ack letter"
+
+chmod a-w "$T/a/mail/.Sent/tmp"; via="$NOBODY"; four="$(kept "$(mb a send b "no room in .Sent")")"; via="$ONE"; told a "${four:-none} went out or was refused, but"; rc=$?
+before="$(lines a ".id == \"$four\"" .line)"; chmod u+w "$T/a/mail/.Sent/tmp"; seen a ".id == \"$four\" and .line == \"ack\""
+is    "one that went out cannot be archived: it says so"      "$rc|$before|$(lines a ".id == \"$four\"" .line | sort | xargs)" "0||ack letter"
+
+known="$(jq -c .c "$T/b/tools/nostr-mailbox/registry.json")"; registry b 'del(.c)'
+five="$(sent "$(mb c send b "from one it does not know yet")")"; told b "REJECTED ${five:0:8}: sender is not in the registry"; rc=$?
+registry b ".c = $known"; seen b ".id == \"$five\" and .line == \"ack\""
+is    "its sender comes into the registry: then it comes"     "$rc $(lines b ".id == \"$five\"" .line | xargs)" "0 letter ack"
+
+# `run` stands still, .run/wake is full, and a reader waits in its write: a letter is in .run/in, and its name does not go into the pipe any more.
+stuck() { # -> readers, held: how many letters came after the pipe was full
+    local n id
+    for n in 1 2 3; do      # a stream can be down just then, and only `run` begins a new one
+        kill -STOP "${RUNS[b]}"; id="$(sent "$(mb a send b "it stands still")")"
+        for _ in $(seq 150); do grep -rqs "$id" "$T/b/mail/.run/in" && break 2; sleep 0.1; done
+        kill -CONT "${RUNS[b]}"; seen b ".id == \"$id\" and .line == \"ack\""
+    done
+    readers="$(pgrep -P "${RUNS[b]}" -f 'mailbox run$')"; PIDS+=( $readers )
+    timeout 2 yes "0 x.0.0" > "$T/b/mail/.run/wake"; id="$(sent "$(mb a send b "behind a full pipe")")"
+    for _ in $(seq 150); do grep -rqs "$id" "$T/b/mail/.run/in" && break; sleep 0.1; done
+    held="$(grep -rls "$id" "$T/b/mail/.run/in" | wc -l)"; }
+alive() { pgrep -f 'mailbox run$' | grep -cxF -- "$1"; }     # <pids, one on each line> -> how many of them. One that has ended and waits for its parent has no such name
+stuck; kill -TERM "${RUNS[b]}"; kill -CONT "${RUNS[b]}"
+for _ in $(seq 100); do (( $(alive "${RUNS[b]}") )) || break; sleep 0.1; done
+is    "SIGTERM while a reader waits in its write: gone in 10 s" "$held $(wc -w <<<"$readers") $(alive "${RUNS[b]}") $(alive "$readers") $(naks b | wc -l)" "1 1 0 0 0"
+kill -9 "${RUNS[b]}" $readers $(naks b) 2>/dev/null; wait "${RUNS[b]}" 2>/dev/null
+up b; six="$(sent "$(mb a send b "once more")")"; seen b ".id == \"$six\" and .line == \"ack\""
+stuck; kill -9 "${RUNS[b]}"; wait "${RUNS[b]}" 2>/dev/null
+for _ in $(seq 200); do (( $(alive "$readers") + $(naks b | wc -l) )) || break; sleep 0.1; done
+is    "  killed hard then: its reader and nak end by themselves" "$held $(wc -w <<<"$readers") $(alive "$readers") $(naks b | wc -l)" "1 1 0 0"
+kill -9 $readers $(naks b) 2>/dev/null
+
+# c reads only a relay that says nothing, and three letters for it are in the outbox: one try in each round, and MAILBOX_RETRY (5) after it.
+down a; silent; quiet="ws://127.0.0.1:$(head -1 "$T/silent")"; via=""; reads a "$ONE" "$quiet"; registry a '.c.relays = ["r1"]'
+for n in 1 2 3; do MAILBOX_RELAY_TIMEOUT=2 mb a send c "for the silent relay, $n" >/dev/null; done; n="$(waiting a | wc -l)"
+mkdir "$T/count"; cat > "$T/count/nak" <<END
+#!/usr/bin/env bash
+[[ "\$1" == event && " \$* " != *" -k "* && " \$* " == *" $quiet "* ]] && date +%s >> "$T/tries"
+exec "$real" "\$@"
+END
+chmod +x "$T/count/nak"; : > "$T/tries"; PATH="$T/count:$PATH" up a MAILBOX_RELAY_TIMEOUT=2
+for _ in $(seq 900); do (( $(wc -l < "$T/tries") >= 5 )) && break; sleep 0.1; done
+is    "a silent relay of two, three letters for it: one try in 5 s" "$n $(awk 'NR > 1 && $1 - last < 5 { quick++ } { last = $1 } END { print (NR >= 5), quick + 0 }' "$T/tries")" "3 1 0"
+down a; rm -f "$T/a/mail/.Outbox/cur/"*; rm "$T/a/tools/nostr-mailbox/relays.json"; via="$ONE"; registry a 'del(.c.relays)'
+
+# b does not run any more. The end comes before the first question: ASK_AFTER is 600. A busy machine can need the whole time only to send it.
+over() { # <who> -> id, end: a letter of a's for it that `run` has seen before its end
+    local n
+    for n in 15 40 80; do id="$(sent "$(mb a send "$1" --exp "$n" "soon over")")"; seen a ".id == \"$id\""
+        end="$(lines a ".id == \"$id\" and .line == \"letter\"" .exp)"; (( $(date +%s) < ${end:-0} - 5 )) && return 0; done; return 1; }
+said() { seen a ".line == \"nobody\" and .id == \"$id\"" 100; lines a ".line == \"nobody\" and .id == \"$id\"" "[.to, .at >= $end]" | xargs; }     # -> what it says of that one, and is it over
+up a; over b; first="$id"
+is    "its end comes before the first question: \`nobody\`"    "$(said)" "[b,true]"
+down a; up a MAILBOX_ASK_AFTER=8 MAILBOX_ASK_TIMES=2; over c; registry a 'del(.c)'
+is    "  the same for one who has left the registry"          "$(said)" "[c,true]"
+is    "  and once for each"                                   "$(lines a ".line == \"nobody\" and (.id == \"$first\" or .id == \"$id\")" .id | wc -l)" "2"
 }
 
 # --- its relay goes and comes back --------------------------------------------------------------------------

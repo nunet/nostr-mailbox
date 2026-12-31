@@ -309,6 +309,8 @@ routes_to() { # <registry-name> -> relay URLs, one per line
 
 # Default, then the next one, then the next: the first relay that takes it ends the
 # send. No broadcast -- one copy on one relay the recipient reads is delivery.
+# SILENT: within one round of `run`'s outbox, the relays that did not answer a letter before this one.
+declare -A SILENT=()
 publish_to() { # <registry-name> <signed-event> -> the URL that took it
     # rc: RC_TIMEOUT if every relay timed out, RC_REFUSED if any refused or was
     # unreachable, 1 if none of ours is one the contact reads.
@@ -323,6 +325,7 @@ publish_to() { # <registry-name> <signed-event> -> the URL that took it
     [[ -n "$urls" ]] || { PUBLISH_WHY="none of our relays is one $1 reads"
         warn "none of our relays is one $1 reads (registry.json \"relays\")"; return 1; }
     while IFS= read -r url; do
+        if [[ -n "${SILENT[$url]:-}" ]]; then PUBLISH_WHY+="${PUBLISH_WHY:+; }$url: did not answer just now"; away=1; continue; fi
         rc=0; err="$(nak_put "$2" "$url" 2>&1)" || rc=$?
         # A relay can say it with a no, too: it has this event already (NIP-01).
         if (( ENVELOPE && rc )) && [[ "$(nak_line "$err")" == *"failed: msg: duplicate:"* ]]; then rc=0; fi
@@ -330,6 +333,7 @@ publish_to() { # <registry-name> <signed-event> -> the URL that took it
         if (( rc == 124 )); then
             warn "relay $url did not answer within ${MAILBOX_RELAY_TIMEOUT}s"
             PUBLISH_WHY+="${PUBLISH_WHY:+; }$url: did not answer within ${MAILBOX_RELAY_TIMEOUT}s"; away=1
+            [[ -z "${SILENT[round]:-}" ]] || SILENT[$url]=1
         elif (( ENVELOPE )) && ! relay_says_no "$err"; then
             warn "relay $url could not be reached or cannot take it now (nak exit $rc)$(nak_why "$err")"
             PUBLISH_WHY+="${PUBLISH_WHY:+; }$url$(nak_why "$err")"; away=1
@@ -786,7 +790,7 @@ ack_state() { # <message-id> -> "" | delivered | read; with the envelope "" | ar
 # member could tick someone else's message, and a false "delivered" is worse
 # than none -- it is the sender believing a message landed when it did not.
 ack_take() { # <id> <event> ; counts in its caller's n and failed
-    local id="$1" ev="$2" msg state author who sent_to f number
+    local id="$1" ev="$2" msg state author who sent_to f number being=""
     [[ -n "$ev" ]] || return 0
     held "$id" && return 0
     printf '%s' "$ev" | nak_verify || return 0
@@ -804,22 +808,27 @@ ack_take() { # <id> <event> ; counts in its caller's n and failed
     else
         [[ -n "$msg" && ( "$state" == delivered || "$state" == read ) ]] || return 0
     fi
+    # The outbox first: between two looks the letter can be archived and taken out there.
+    (( ! ENVELOPE )) || being="$(compgen -G "$OUTBOX/cur/*.$msg" || true)"
     f="$(find "$SENT/cur" -type f -name "*.$msg.*" 2>/dev/null | head -1)"
     # Sent anew while the first one was in the outbox: only the new one names it.
     [[ -z "$f" ]] && (( ENVELOPE )) && f="$(grep -rlxF -- "X-Mailbox-First: $msg" "$SENT/cur" 2>/dev/null | head -1)"
-    [[ -n "$f" ]] || return 0                       # not a message we sent
+    if [[ -z "$f" ]]; then                          # not a message we sent, or its ACK was faster than our archive
+        [[ -z "$being" ]] || { unset "HELD[$id]"; (( failed )) || failed=2; }
+        return 0
+    fi
     sent_to="$(hdr "$f" To | cut -d' ' -f1)"
     [[ "$sent_to" == "$who" ]] || return 0          # not from the addressee
     # Asked, because the caller runs this inside $( ), where errexit is off.
     if ! { printf '%s' "$ev" > "$ACKS/tmp/x.$$" \
            && mv "$ACKS/tmp/x.$$" "$ACKS/cur/$(jq -r '.created_at' <<<"$ev").$id.ack-$msg-$state$number.$MAILBOX_AVATAR"; }; then
-        failed=1; return 0
+        failed=1; unset "HELD[$id]"; return 0
     fi
     n=$((n+1))
     return 0
 }
 
-ack_claim() { # -> count on stdout; fails if an ack could not be written
+ack_claim() { # -> count on stdout; 1: an ack could not be written, 2: one came for a letter that is just being sent
     local ev id n=0 failed=0
     held_load                                           # after the mail loop: it sees what that claimed
     while IFS=$'\t' read -r id ev; do
@@ -1171,12 +1180,12 @@ cmd_fetch() {
     # The marks move only when every write of both loops worked: after a failed
     # one the next fetch has to be given the same span again, by hand or not.
     local acked
-    acked="$(ack_claim)" || failed=1
+    acked="$(ack_claim)" || { rc=$?; (( failed )) || failed=$rc; }
     acked="${acked:-0}"
     claim_free
     if (( failed )); then rm -f "$FETCH_PENDING"; else fetch_commit; fi
-    say "claimed $n new, skipped $dup already held$( ((bad)) && printf ', REJECTED %d unverified' "$bad")$( ((over)) && printf ', %d over their time' "$over")$( (( acked )) && printf ', %d ack(s) for mail you sent' "$acked")$( (( FETCH_FULL )) && printf ', full read')$( (( failed )) && printf ', a write FAILED: no mark moved, the next fetch asks for the same span again')"
-    return "$failed"
+    say "claimed $n new, skipped $dup already held$( ((bad)) && printf ', REJECTED %d unverified' "$bad")$( ((over)) && printf ', %d over their time' "$over")$( (( acked )) && printf ', %d ack(s) for mail you sent' "$acked")$( (( FETCH_FULL )) && printf ', full read')$( (( failed == 1 )) && printf ', a write FAILED: no mark moved, the next fetch asks for the same span again')$( (( failed == 2 )) && printf ', an ACK came for a letter that is just being sent: no mark moved, the next fetch asks for the same span again')"
+    return "$(( failed > 0 ))"
 }
 
 list_line() { # <archived file> -> one line: state, short id, who, [type], subject
@@ -1726,7 +1735,7 @@ cmd_watch() {
 # is needed beside it.
 declare -A OPEN=() ASK_DUE=() ACKED=() ANSWERED=()      # by a letter's NAME
 STREAM=(); BEGAN=(); PULSER=(); THERE=(); ALIVE=(); HEARD=(); PULSED=(); TRIED=(); NEXT=()      # by a relay's number
-now=0; WAKE=""; RUN_AGAIN=1; OUT_NEXT=0; RELAY_WORD=""
+now=0; WAKE=""; RUN_AGAIN=1; OUT_NEXT=0; RELAY_WORD=""; REGISTRY_SUM=""
 
 run_line() { printf '%s\n' "$1" >&3 || exit 1; }
 run_note() { printf '%s\n' "$1" >> "$RUN/said"; }
@@ -1740,23 +1749,27 @@ run_worked() { # `now` anew. What `run` itself needed since then, to take in or 
 # --- its streams, one for each relay
 stream_read() { # <relay's number> <pid of its nak> ; events on stdin
     # Each into a file, and only its name into the pipe: above 4096 bytes two writers mix.
-    local line part="" n=0 rc name
+    local line part="" n=0 rc name how=end both="$WAKE"
+    # Only to write: once `run` is killed hard nobody reads it, and a write into a full one fails instead of waiting for ever.
+    trap '' PIPE; exec {WAKE}> "$RUN/wake"; exec {both}>&-
     while :; do
         rc=0; IFS= read -r -t 5 line || rc=$?
         if (( rc == 0 )); then
             n=$((n+1)); name="$1.$2.$n"
-            printf '%s\n' "$part$line" > "$RUN/in/$name" && printf '%s %s\n' "$1" "$name" >&"$WAKE"
+            { printf '%s\n' "$part$line" > "$RUN/in/$name"; } 2>/dev/null || { how=anew
+                warn "what came from a relay cannot be written into $RUN/in; trying again"; rm -f "$RUN/in/$name"; break; }
+            printf '%s %s\n' "$1" "$name" 2>/dev/null >&"$WAKE" || break
             part=""
         elif (( rc > 128 )); then part+="$line"; kill -0 "$$" 2>/dev/null || break    # `run` was killed hard
         else break; fi
     done
     kill "$2" 2>/dev/null
-    printf '%s end.%s\n' "$1" "$2" >&"$WAKE"
+    printf '%s %s.%s\n' "$1" "$how" "$2" 2>/dev/null >&"$WAKE"
 }
 stream_start() { # <relay's number>
     local out
     exec {out}< <(exec nak req --auth --stream -k "$KIND_MESSAGE" -k "$KIND_ACK" -k "$KIND_PROBE" \
-        --tag "p=$MY_PUBKEY" "${RELAY_URLS[$1]}" </dev/null 2>/dev/null 3>&- 8>&-)
+        --tag "p=$MY_PUBKEY" "${RELAY_URLS[$1]}" </dev/null 2>/dev/null 3>&- 8>&- {WAKE}>&-)
     STREAM[$1]=$!
     stream_read "$1" "${STREAM[$1]}" <&"$out" 3>&- 8>&- &
     exec {out}<&-
@@ -1769,7 +1782,7 @@ stream_stop() { # <relay's number>
 stream_pulse() { # <relay's number>
     # $now in it: two of the same date would be one event, and nak hands that out once.
     timeout --kill-after=2 "$((3 * MAILBOX_RETRY))" nak event --auth -k "$KIND_PROBE" --tag "p=$MY_PUBKEY" --created-at "${BEGAN[$1]}" -c "$now" \
-        "${RELAY_URLS[$1]}" </dev/null >/dev/null 2>&1 3>&- 8>&- &
+        "${RELAY_URLS[$1]}" </dev/null >/dev/null 2>&1 3>&- 8>&- {WAKE}>&- &
     PULSER[$1]=$!; PULSED[$1]=$now
     (( TRIED[$1] )) || { TRIED[$1]=$now; (( ! HEARD[$1] )) || ALIVE[$1]=0; }
 }
@@ -1799,6 +1812,15 @@ run_streams() {
 run_anew() {
     local i there
     for i in "${!RELAY_URLS[@]}"; do there="${THERE[$i]}"; stream_stop "$i"; THERE[i]="$there"; NEXT[i]=$((now + MAILBOX_RETRY)); done
+}
+# Somebody who was unknown until now may have written: everything is read anew, as `fetch` does it.
+run_registry() {
+    local sum
+    [[ "$MAILBOX_REGISTRY" -nt "$RUN/registry" || "$MAILBOX_REGISTRY" -ot "$RUN/registry" ]] || return 0
+    { touch -r "$MAILBOX_REGISTRY" "$RUN/registry" && sum="$(cksum < "$MAILBOX_REGISTRY")"; } 2>/dev/null || return 0     # it is just being replaced
+    [[ "$sum" != "$REGISTRY_SUM" ]] || return 0
+    [[ -z "$REGISTRY_SUM" ]] || { held_load; held_names; run_anew; }
+    REGISTRY_SUM="$sum"
 }
 run_in() { # <file in .run/in> ...
     local n=0 dup=0 bad=0 failed=0 over=0 name id ev asked=()
@@ -1934,29 +1956,31 @@ run_know() { # <in|out> ; run_heads on stdin
     done
 }
 run_asking() {
-    local name at end cont to count last hex ev
+    local name at end cont to count last said due hex ev
     [[ " ${THERE[*]} " == *" 1 "* ]] || return 0
     for name in "${!OPEN[@]}"; do
         (( now >= ${ASK_DUE[$name]} )) || continue
         read -r at end cont to <<<"${OPEN[$name]}"
-        count=0; last="$at"; [[ -f "$RUN/asked/$name" ]] && read -r count last < "$RUN/asked/$name"
+        count=0; last="$at"; said=""; [[ -f "$RUN/asked/$name" ]] && read -r count last said < "$RUN/asked/$name"
         if (( end <= now )) || [[ "$cont" == - && -n "${ACKED[$name]:-}" || "$cont" != - && -n "${ANSWERED[$name]:-}" ]]; then
+            [[ -n "$said" || -n "${ACKED[$name]:-}" || -n "${ANSWERED[$name]:-}" ]] || run_line "{\"line\":\"nobody\",\"id\":\"$name\",\"to\":\"$to\",\"at\":$now}"
             unset "OPEN[$name]" "ASK_DUE[$name]"; rm -f "$RUN/asked/$name"; continue
         fi
-        if [[ -z "${ACKED[$name]:-}" ]] && (( count == MAILBOX_ASK_TIMES )); then
+        if [[ -z "$said" && -z "${ACKED[$name]:-}" ]] && (( count >= MAILBOX_ASK_TIMES )); then
             run_line "{\"line\":\"nobody\",\"id\":\"$name\",\"to\":\"$to\",\"at\":$now}"
-            count=$((count + 1)); printf '%s %s\n' "$count" "$last" > "$RUN/asked/$name"
+            said=said; printf '%s %s %s\n' "$count" "$last" "$said" > "$RUN/asked/$name"
         fi
         # After `nobody`: one without an answer to wait for is asked about no more.
-        if [[ "$cont" == - ]] && (( count > MAILBOX_ASK_TIMES )); then ASK_DUE[$name]="$end"; continue; fi
-        if [[ -n "${ACKED[$name]:-}" ]] || (( count > MAILBOX_ASK_TIMES )); then
-            if (( now < last + MAILBOX_ASK_OPEN )); then ASK_DUE[$name]=$((last + MAILBOX_ASK_OPEN)); continue; fi
-        elif (( now < last + MAILBOX_ASK_AFTER )); then ASK_DUE[$name]=$((last + MAILBOX_ASK_AFTER)); continue; fi
+        if [[ "$cont" == - && -n "$said" ]]; then ASK_DUE[$name]="$end"; continue; fi
+        if [[ -n "${ACKED[$name]:-}" || -n "$said" ]]; then
+            due=$((last + MAILBOX_ASK_OPEN))
+        else due=$((last + MAILBOX_ASK_AFTER)); fi
+        if (( now < due )); then ASK_DUE[$name]=$((due < end ? due : end)); continue; fi        # its end can come first
         hex="$(jq -r --arg n "$to" '.[$n].pubkey_hex // empty' "$MAILBOX_REGISTRY")"
         # It counts only if a relay took the question.
         if [[ -n "$hex" ]] && ev="$(nak_sign -k "$KIND_PROBE" --tag "e=$name" --tag "p=$hex" -c "")" && publish_to "$to" "$ev" >/dev/null 2>&1; then
-            [[ -n "${ACKED[$name]:-}" ]] || (( count > MAILBOX_ASK_TIMES )) || count=$((count + 1))
-            printf '%s %s\n' "$count" "$now" > "$RUN/asked/$name"
+            [[ -n "${ACKED[$name]:-}" || -n "$said" ]] || count=$((count + 1))
+            printf '%s %s %s\n' "$count" "$now" "$said" > "$RUN/asked/$name"
             ASK_DUE[$name]="$now"        # the next look works out when it is asked about again
         else ASK_DUE[$name]=$((now + MAILBOX_RETRY)); run_doubt; fi
     done
@@ -1968,6 +1992,7 @@ run_outbox() {
     local f rc there=0
     (( now >= OUT_NEXT )) || return 0
     [[ " ${THERE[*]} " == *" 1 "* ]] && there=1 || OUT_NEXT=$((now + MAILBOX_RETRY))
+    SILENT=([round]=1)
     for f in "$OUTBOX/cur/"*; do
         [[ -f "$f" ]] || continue
         (( there )) || envelope_over < "$f" || continue       # its end needs no relay
@@ -1975,17 +2000,20 @@ run_outbox() {
         rc=0; outbox_send 2>/dev/null || rc=$?
         exec {OUT_LOCK}<&-
         (( rc == 0 || rc == RC_REFUSED )) && continue
-        OUT_NEXT=$((now + MAILBOX_RETRY))
+        printf -v OUT_NEXT '%(%s)T' -1; OUT_NEXT=$((OUT_NEXT + MAILBOX_RETRY))      # from now, not from when the round began
+        (( rc != 2 )) || warn "${f##*.} went out or was refused, but that cannot be written down; trying again"
         (( rc == RC_TIMEOUT )) || continue
         run_doubt
         (( ${#RELAY_URLS[@]} > 1 )) || break
     done
+    SILENT=()
 }
 
 run_end() {
     local pid
     trap '' TERM INT HUP PIPE
-    for pid in ${STREAM[@]+"${STREAM[@]}"} ${PULSER[@]+"${PULSER[@]}"}; do [[ -z "$pid" ]] || kill "$pid" 2>/dev/null; done
+    # The readers too: one can wait in its write for us.
+    for pid in $(jobs -p) ${STREAM[@]+"${STREAM[@]}"}; do [[ -z "$pid" ]] || kill "$pid" 2>/dev/null; done
     wait
     rm -rf "$RUN/in"
 }
@@ -1996,9 +2024,11 @@ run_changed() { # has one of its folders changed since the last look?
     done
     return 1
 }
-run_heard() { # <relay's number> <file in .run/in, or end.PID> ; in cmd_run's `files`
-    if [[ "$2" == end.* ]]; then
-        [[ "${2#end.}" == "${STREAM[$1]}" ]] && stream_stop "$1"
+run_heard() { # <relay's number> <file in .run/in, or end.PID, or anew.PID> ; in cmd_run's `files`
+    if [[ "$2" == end.* || "$2" == anew.* ]]; then
+        [[ "${2#*.}" == "${STREAM[$1]}" ]] || return 0
+        stream_stop "$1"
+        [[ "$2" == end.* ]] || THERE[$1]=1          # something came out of it: its relay is there
         return 0
     fi
     files+=( "$2" )
@@ -2019,7 +2049,7 @@ cmd_run() {
     exec 3>&1 1>&2                 # 3: the lines, and nothing else
     set +e
     trap 'exit 0' TERM INT HUP; trap 'exit 1' PIPE; trap run_end EXIT
-    rm -rf "$RUN/in" "$RUN/wake"; mkdir "$RUN/in" && mkfifo "$RUN/wake" && exec {WAKE}<> "$RUN/wake" || die "$RUN cannot be written"
+    rm -rf "$RUN/in" "$RUN/wake" "$RUN/registry"; mkdir "$RUN/in" && mkfifo "$RUN/wake" && exec {WAKE}<> "$RUN/wake" || die "$RUN cannot be written"
     [[ -s "$RUN/said" && -n "$(tail -c1 "$RUN/said")" ]] && echo >> "$RUN/said"       # killed while it wrote
     [[ -f "$RUN/said" ]] || : > "$RUN/said"
     [[ -f "$RUN/relay" ]] && RELAY_WORD="$(<"$RUN/relay")"
@@ -2034,7 +2064,7 @@ cmd_run() {
             if run_changed; then RUN_AGAIN=1; else RUN_AGAIN=0; fi
             run_look
         fi
-        run_streams; run_outbox; run_asking; run_worked
+        run_registry; run_streams; run_outbox; run_asking; run_worked
         files=()
         rc=0; IFS= read -r -t 1 -u "$WAKE" line || rc=$?
         run_time
