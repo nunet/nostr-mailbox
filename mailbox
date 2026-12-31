@@ -218,10 +218,26 @@ nak_decrypt() { # <peer-hex> <ciphertext>
 # avatar's own key from $NOSTR_SECRET_KEY; a relay that never asks never sees it.
 #
 # A req never gets our stdin: see nak_sign below.
+#
+# Now and then a req misses the relay's demand to sign in (6 of 200 reads, measured). nak
+# then prints nothing and ends with 0, as if there were no mail. What tells the two apart
+# is its line "authenticating to ...", which is missing then. So a read that brought nothing
+# and has no such line is asked again, at most twice. If the line is still missing then,
+# READ_IN_DOUBT is 1: missed each time, or a relay that never demands a sign-in and has
+# nothing. nak cannot tell us which, so the exit code stays 0 and no mark moves (read_all).
 nak_relay() { # <event|req> <nak args...> <relay-url>
-    local rc=0 verb="$1"; shift
+    local rc=0 verb="$1" got err; shift
     if [[ "$verb" == req ]]; then
-        timeout --signal=INT --kill-after=5 "$MAILBOX_RELAY_TIMEOUT" nak req --auth "$@" </dev/null 8>&- || rc=$?
+        got="$(mktemp "${TMPDIR:-/tmp}/mailbox-req.XXXXXX")" || return 1
+        for _ in 1 2 3; do
+            rc=0; err="$(timeout --signal=INT --kill-after=5 "$MAILBOX_RELAY_TIMEOUT" nak req --auth "$@" 2>&1 >"$got" </dev/null 8>&-)" || rc=$?
+            [[ -z "$err" ]] || printf '%s\n' "$err" >&2
+            READ_IN_DOUBT=0
+            [[ "$rc" == 0 && ! -s "$got" && "$err" != *"authenticating "* ]] || break
+            READ_IN_DOUBT=1
+        done
+        cat "$got" || rc=1
+        rm -f "$got"
     else
         timeout --signal=INT --kill-after=5 "$MAILBOX_RELAY_TIMEOUT" nak "$verb" --auth "$@" 8>&- || rc=$?     # 8: the lock of `run`
     fi
@@ -483,10 +499,12 @@ read_all() { # <kind> -> the events of that kind addressed to us, from every rel
         since=(); mark=""
         if (( ! FETCH_FULL )); then mark="$(mark_of "$kind" "$url")"; fi
         if [[ "$mark" =~ ^[0-9]+$ ]]; then since=(--since "$(( mark - FETCH_OVERLAP ))"); fi
-        rc=0; nak_relay req -k "$kind" --tag "p=$MY_PUBKEY" ${since[@]+"${since[@]}"} "$url" || rc=$?
+        rc=0; READ_IN_DOUBT=0
+        nak_relay req -k "$kind" --tag "p=$MY_PUBKEY" ${since[@]+"${since[@]}"} "$url" || rc=$?
         if (( rc == 0 )); then
             ok=1
-            if [[ -n "$FETCH_PENDING" ]]; then printf '%s\t%s\t%s\n' "$kind" "$url" "$FETCH_AT" >> "$FETCH_PENDING"; fi
+            # In doubt: no new mark. The next fetch asks from the old one, or for everything after a full read.
+            if [[ -n "$FETCH_PENDING" ]] && (( ! READ_IN_DOUBT )); then printf '%s\t%s\t%s\n' "$kind" "$url" "$FETCH_AT" >> "$FETCH_PENDING"; fi
             continue
         fi
         (( rc == 124 )) || out="$RC_REFUSED"

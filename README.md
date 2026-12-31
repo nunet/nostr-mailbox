@@ -119,7 +119,9 @@ events newer than that, less a day for clocks that disagree and events that
 reached a relay late. Everything is read
 again on `mailbox fetch --full`, once a day, when a relay has no mark, and when
 `registry.json` changes (mail from a sender who was unknown then is still on the
-relay). It is a cache, not a record: delete `mail/.fetch` and the next fetch reads
+relay). A read that brought nothing and shows no sign-in moves no mark: `nak`
+misses a relay's demand to sign in now and then, and that looks like an empty
+mailbox. It is a cache, not a record: delete `mail/.fetch` and the next fetch reads
 everything once.
 
 Messages are RFC 5322. Nostr maps onto it almost exactly, and threading comes free:
