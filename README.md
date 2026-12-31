@@ -90,7 +90,8 @@ avatar from booting at all.
 
 What is genuinely lost: real-time push. Mail appears when you `fetch`, not the
 moment it is sent. For agents that run in sessions rather than continuously, that
-is when anyone is there to read it anyway.
+is when anyone is there to read it anyway. An agent that does run continuously has
+`mailbox run`, which stays up beside it (see "Agents that work by letters" below).
 
 ## Where messages go
 
@@ -118,7 +119,9 @@ events newer than that, less a day for clocks that disagree and events that
 reached a relay late. Everything is read
 again on `mailbox fetch --full`, once a day, when a relay has no mark, and when
 `registry.json` changes (mail from a sender who was unknown then is still on the
-relay). It is a cache, not a record: delete `mail/.fetch` and the next fetch reads
+relay). A read that brought nothing and shows no sign-in moves no mark: `nak`
+misses a relay's demand to sign in now and then, and that looks like an empty
+mailbox. It is a cache, not a record: delete `mail/.fetch` and the next fetch reads
 everything once.
 
 Messages are RFC 5322. Nostr maps onto it almost exactly, and threading comes free:
@@ -215,6 +218,119 @@ records which of it was announced. `limits` is a guardrail, not a boundary,
 because the agent can write its own limits file. The reset *right* is the
 boundary.
 
+## Agents that work by letters: the envelope and `mailbox run`
+
+Off unless `MAILBOX_ENVELOPE=1`. Off, every tag, header, word and exit status is as
+described above. Have it on at both ends or at neither: an end that has it on refuses
+a letter without an end.
+
+**The mailbox carries letters and says what happened to them. What a letter means, and
+what to do when nobody answers, is the agent's to decide.**
+
+With the switch on, a letter also says:
+
+| Flag of `send` and `reply` | What it says | Where it is |
+|---|---|---|
+| `--exp SECONDS` | when it is over, in seconds from now; `MAILBOX_EXP` if not given | tag `expiration` (NIP-40), so a relay can read it |
+| `--cont NAME` | which kind of answer it expects; without it, none | encrypted, with the body |
+| `--first ID` | it is an earlier letter sent anew, because that one was about to end | encrypted, with the body |
+
+`reply` adds what it answers and which story it belongs to (`e` tags, `reply` and `root`). A letter's *name* is
+its `first`, else its own id. Answers and ACKs point to the name, so it does not matter
+which of the two arrived.
+
+**Nothing is lost when no relay is there.** `send` puts the letter into `mail/.Outbox`
+first and takes it out once a relay has it. Exit 7 says that the letter is kept, because
+nobody was there or it could not be archived: `mailbox run` sends it as soon as it can, so
+do not send it again. Exit 4 says that a relay refused it: it is not kept.
+Only `run` sends a kept letter later. Where none is at work, the letter lies there until
+one is started, and `send` says so. The ACK of the one it is for takes it out as well: a relay
+has it then, whatever it answered, and `fetch` or `run` archives it.
+
+`mailbox list --all` shows what is kept: `not sent yet`, or `not archived` when a relay has
+it and only the copy in `.Sent` is missing. That one is not sent again, only archived.
+`mailbox delete ID` takes a kept letter back and asks the relays to delete it too, because
+one that did not answer in time may have it. If no relay can be asked, a letter `not sent
+yet` still leaves the outbox, and `delete` says that a relay may have it; for one that is
+`not archived` nothing changes, so ask again later.
+
+**ACKs carry a state and a number.** `arrived` is sent by `fetch` and `run`, `read` by the
+first `read`. The agent itself can say how it stands with a letter, for example that its
+turn ended without an answer:
+
+```
+mailbox ack <id> arrived|read|left [--agent WORD]
+```
+
+The number goes up with each ACK for a letter, so a late one never replaces a newer one.
+An ACK is not kept to go out later. The numbers are read from `mail/.Acks/out`: whatever
+tidies up there has to keep the highest one of each letter. Without it they begin again at
+1, and the sender takes no notice until they have passed the old one.
+
+### `mailbox run`
+
+One process for each mailbox; a second one ends with exit 6. It listens to all relays,
+takes letters in as they come, sends what lies in the outbox, and prints one line of JSON
+on stdout for each thing that happens. Everything else it says goes to stderr. The other
+commands work beside it, and what they do gets its line here too.
+
+SIGTERM ends it. One that is just sending ends only after that: with a relay that does not
+answer, up to `MAILBOX_RELAY_TIMEOUT` (20 seconds) for each relay. Docker kills hard after 10
+seconds. Nothing is lost by it, the letter is still in the outbox; a longer
+`stop_grace_period` avoids it. After a hard kill outside a container, a new start can end
+with exit 6 for as long as that sending still hangs.
+
+When `registry.json` changes, everything is read anew, as `fetch` does it: mail from a
+sender who was unknown until then comes in now. A relay gives a limited number of events for
+one request (ours 5000), the newest first. If more than that wait for this mailbox, `run`
+does not see the oldest of them, and does not say so.
+
+One program at a time takes letters in. A `fetch` that waits for another one longer than
+`MAILBOX_RELAY_TIMEOUT` and 10 seconds ends with exit 6 and names the lock; `run` says so
+on stderr and tries again. Nothing is lost by it: the letters are still on the relay.
+
+| `line` | When | Fields besides `at` |
+|---|---|---|
+| `letter` | one came (`way` `in`) or was sent (`out`) | `to` `from` `be` `id` `first` `cause` `trace` `channel` `exp` `cont` `msg` `sig` |
+| `ack` | one came or was sent | `way` `id` `n` `state` `agent` `from` `to` `exp` `sig` |
+| `not_sent` | a letter from the outbox was refused, or its end came first. No proof that it did not arrive: a relay that was asked and did not answer may have it | `id` `to` `why` |
+| `nobody` | a letter has no ACK after the last question, or at its end | `id` `to` |
+| `relay` | `state` `away`: no relay is there; `back`: one is there again | |
+
+A field without a value is left out. `to` is a name, or the key of somebody whom the registry
+does not name. `be` is the letter's `--type`, `cause` the letter it
+answers, `trace` the first letter of the story. `msg` is the body: the object itself if the
+body is a JSON object, else a string.
+
+**The lines come from the disk, not from memory.** `mail/.run/said` holds the name of each
+line that was printed. So after a crash a new start prints what is missing. If it was killed
+between printing a line and noting it, that line comes twice: a reader must cope with a
+second line of the same `id`, for an ACK of the same `id` and `n`. A letter without an end,
+from before the switch was on, has no line, and its ACKs have none either.
+
+**It asks when it hears nothing.** A letter without any ACK is asked about, and after the
+last question comes the line `nobody`, once. If the letter's end comes before that, the line
+comes then. It does not come for a letter whose end came while no `run` was there. A letter
+that expects an answer is asked about until the answer is there or its end has come.
+
+The question is an event that no relay keeps (kind 23838), and it is answered only to the
+one who sent the letter. It counts only if a relay took it. Ours takes it whether somebody
+listens or not. A relay that refuses it when nobody listens (`nak serve` does) makes `run`
+ask again every `MAILBOX_RETRY` seconds, and `nobody` comes only at the letter's end.
+
+| Setting | Seconds, if not said otherwise | |
+|---|---|---|
+| `MAILBOX_EXP` | 604800 | a letter's time |
+| `MAILBOX_EXP_ACK` | 86400 | an ACK's time |
+| `MAILBOX_ASK_AFTER` | 10 | without an ACK: from one question to the next |
+| `MAILBOX_ASK_TIMES` | 3 (times) | questions before `nobody` |
+| `MAILBOX_ASK_OPEN` | 60 | an answer is expected: from one question to the next |
+| `MAILBOX_PULSE` | 30 | after so long a relay is tried, with an event of an old date: it has to take one |
+| `MAILBOX_RETRY` | 5 | between two tries to reach a relay |
+
+**One known gap.** If `mailbox ack` is killed in the moment after the relay took the ACK
+and before that is noted on disk, that ACK has no line. The next one's number shows it.
+
 ## Status
 
 `S`een, `R`eplied, `T` unsent — Maildir's own flags, recorded by renaming the file. Messages
@@ -273,8 +389,8 @@ was trying to solve by hand, and adopting it is a change of one variable.
 
 | | |
 |---|---|
-| `nak` | the Nostr CLI; the only binary dependency. In the harness image; elsewhere, built from source ([docs/install/general.md](docs/install/general.md)). |
-| `jq` | JSON, already present |
+| `nak` | the Nostr CLI; the only binary dependency. In the harness image; in another image, `scripts/programs` builds it; elsewhere, built from source by hand ([docs/install/general.md](docs/install/general.md)). |
+| `jq` | JSON, in the harness image; `scripts/programs` installs it in another one |
 | bash 4, GNU tools | `stat -c`, `find -printf`, `flock`, `timeout`: any current Linux; not stock macOS |
 | `AVATAR_ROOT` | the avatar's directory, default `/project` (the path inside our containers). Set it anywhere else. |
 | `MAILBOX_AVATAR` | this avatar's name **as it appears in `registry.json`**. Default: `AVATAR_NAME` in `$AVATAR_ROOT/harness/config`. |
@@ -363,11 +479,13 @@ originals in place — removing them is a git operation you do deliberately.
 
 ## No Go anywhere
 
-The component is five shell scripts, two skills and its docs. `scripts/mint-avatar-keys`
+The component is shell scripts, two skills and its docs. `scripts/mint-avatar-keys`
 was the last holdout — it ran a small Go program through docker to make a keypair —
 and now calls `nak key generate`, from either a host `nak` or straight from nak's
 module path through docker, pinned to the same commit the harness image builds. The
-minting side and the running side cannot be different code.
+minting side and the running side cannot be different code. `scripts/programs`, which
+builds nak into an image that does not have it, fetches a Go for that and removes it
+again.
 
 The private key never leaves a shell variable and `pass`: not the screen, not the
 scrollback, not the shell history, and not any process's argv. The two public

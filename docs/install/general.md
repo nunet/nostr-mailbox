@@ -50,6 +50,11 @@ has it can send as you.
   The pinned commit is the one in `agent-sources/*/harness/Dockerfile`
   (`NAK_COMMIT`); use that file's value if it has moved.
 
+**In a container image that has neither jq nor nak**, `scripts/programs` does all of
+this section (Debian or Ubuntu): run it as root while the image is built, before
+`scripts/install`. It builds the same commit of nak with a Go it checks by its
+sha256, and leaves only the programs behind, no Go and no compiler.
+
 `~/.local/bin` must be on your `PATH`. The `export` above covers this shell only.
 On Ubuntu every later shell (and the ones an editor or agent starts) has it once
 the directory exists and you have logged in again.

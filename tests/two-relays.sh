@@ -80,7 +80,8 @@ check "b -> c, no relay in common: refused, not lost"   "$(grep -q 'none of our 
 # --- two messages asking for receipts, in one fetch --------------------------------
 mb a send d --ack --subject "one" "1" >/dev/null; mb a send d --ack --subject "two" "2" >/dev/null
 check "d claims BOTH ack-requesting messages in one fetch" "$(mb d fetch | grep -q 'claimed 2 new'; echo $?)"
-check "a gets both receipts"                            "$(mb a fetch | grep -q '2 ack(s)'; echo $?)"
+# Every letter asks for a receipt: the three before (to b, c and d) have theirs too.
+check "a gets both receipts, and the three before"      "$(mb a fetch | grep -q ' 5 ack(s)'; echo $?)"
 
 # --- the default goes down -----------------------------------------------------------
 kill "$PID_local"; wait "$PID_local" 2>/dev/null
@@ -89,7 +90,9 @@ check "local down: a -> d falls back to public"        "$(grep -q "via ws://127.
 out="$(mb d fetch)"
 check "d fetches it with local down -- and says local is down" \
                                                         "$(grep -q 'claimed 1 new' <<<"$out" && grep -q 'could not be read' <<<"$out"; echo $?)"
-check "d's receipt reaches a by the fallback too"       "$(mb a fetch | grep -q '1 ack(s)'; echo $?)"
+said="$(mb a fetch)"
+check "d's receipt reaches a by the fallback too"       "$(grep -q '1 ack(s)' <<<"$said"; echo $?)"
+grep -q '1 ack(s)' <<<"$said" || printf '          d said: %s\n          a said: %s\n' "$out" "$said"
 out="$(mb c fetch)"
 check "c, whose only relay is down: the fetch FAILS"   "$(grep -q 'fetch failed' <<<"$out"; echo $?)"
 out="$(mb a send c --subject "c is unreachable" "body")"

@@ -66,7 +66,9 @@ is 'other <npub1other@nostr>' "$out" "the sender is unaffected"
 
 # An unregistered or missing key must not render an empty addressee.
 out="$(event "$ME" 00ff00ff tester | header To)"
-is 'tester <npub1tester@nostr>' "$out" "falls back when the recipient is not in the registry"
+is '00ff00ff <00ff00ff@nostr>' "$out" "the key, when the recipient is not in the registry"
+out="$(event "$THEM" 00ff00ff other | header To)"
+is 'tester <npub1tester@nostr>' "$out" "  of a message that is not ours: us"
 
 if (( fails )); then printf '\n%d case(s) FAILED\n' "$fails"; exit 1; fi
 printf '\nall render-recipient cases passed\n'
