@@ -12,6 +12,8 @@
 #       with MAILBOX_ENVELOPE=1 both also take   [--cont NAME] [--exp SECONDS] [--first ID]
 #   mailbox ack <id> arrived|read|left [--agent WORD]   only with MAILBOX_ENVELOPE=1: tell
 #                                               its sender how it stands with a letter
+#   mailbox run                                 only with MAILBOX_ENVELOPE=1: stay up, take in and
+#                                               send, and print a line of JSON for all that happens
 #   mailbox delete <id>                         unsend mail YOU sent (NIP-09)
 #   mailbox list --all                          ... and the ack state of what you sent
 #   mailbox wait [--timeout SEC]                fetch until new mail arrives; print it
@@ -22,7 +24,8 @@
 #
 # EXIT STATUS: 0 ok; 1 refused or misused (the message says which); 3 a relay did
 # not answer in time; 4 a relay refused or could not be reached; 5 `wait` saw no
-# mail before its timeout; 6 `watch` found another watcher running for this avatar.
+# mail before its timeout; 6 `watch` found another watcher running for this avatar,
+# or `run` another `run`.
 # With MAILBOX_ENVELOPE=1, of `send` and `reply`: 3 nobody was there to take the letter,
 # it is kept and goes out later; 4 a relay said no, it is not kept. Of `ack` the same, but
 # an ACK is never kept to go out later.
@@ -142,6 +145,11 @@ fi
 ENVELOPE=0; [[ "${MAILBOX_ENVELOPE:-}" == 1 ]] && ENVELOPE=1
 : "${MAILBOX_EXP:=604800}"          # a letter's time in seconds, when --exp says nothing
 : "${MAILBOX_EXP_ACK:=86400}"       # an ack's
+# Of `run`, in seconds: a letter without any ACK is asked about after ASK_AFTER, ASK_TIMES
+# times; one that expects an answer every ASK_OPEN. A relay we heard nothing from for PULSE is
+# tried; RETRY lies between two tries.
+: "${MAILBOX_ASK_AFTER:=10}"; : "${MAILBOX_ASK_TIMES:=3}"; : "${MAILBOX_ASK_OPEN:=60}"
+: "${MAILBOX_PULSE:=30}"; : "${MAILBOX_RETRY:=5}"
 KIND_NAME='^[A-Z][A-Z0-9_-]{0,63}$'
 SECONDS_FROM_NOW='^[1-9][0-9]{0,8}$'
 
@@ -211,9 +219,9 @@ nak_decrypt() { # <peer-hex> <ciphertext>
 nak_relay() { # <event|req> <nak args...> <relay-url>
     local rc=0 verb="$1"; shift
     if [[ "$verb" == req ]]; then
-        timeout --signal=INT --kill-after=5 "$MAILBOX_RELAY_TIMEOUT" nak req --auth "$@" </dev/null || rc=$?
+        timeout --signal=INT --kill-after=5 "$MAILBOX_RELAY_TIMEOUT" nak req --auth "$@" </dev/null 8>&- || rc=$?
     else
-        timeout --signal=INT --kill-after=5 "$MAILBOX_RELAY_TIMEOUT" nak "$verb" --auth "$@" || rc=$?
+        timeout --signal=INT --kill-after=5 "$MAILBOX_RELAY_TIMEOUT" nak "$verb" --auth "$@" 8>&- || rc=$?     # 8: the lock of `run`
     fi
     (( rc == 124 )) && printf '\033[1;31mmailbox:\033[0m relay %s did not answer within %ss\n' \
         "${*: -1}" "$MAILBOX_RELAY_TIMEOUT" >&2
@@ -354,7 +362,7 @@ nak_get() { # <event-id> -> the event from any relay that still serves it, or no
 # "+" is NIP-25's content for a positive reaction; the ack tag says WHICH of the
 # two facts this is. k records the kind reacted to, as NIP-25 asks. It is routed
 # like mail: to a relay the message's author reads.
-nak_ack() { # <message-id> <message-author-hex> <word> [<how the agent stands>]
+nak_ack() { # <message-id> <message-author-hex> <word; none: the last one once more> [<how the agent stands>]
     local ev file
     if (( ENVELOPE )); then ev="$(ack_new "$@")" || return 1
     else ev="$(ack_sign "$@")" || return 1; fi
@@ -376,8 +384,13 @@ ack_sign() { # <message-id> <message-author-hex> <word> [<tag> ...] -> signed ev
 # numbers go on after a new start, and none is given twice: one program at a time.
 ack_new() ( # as nak_ack -> signed event, and it is on the disk
     mkdir -p "$ACKS"/{tmp,out} && exec 9> "$ACKS/out/.lock" && flock -w 20 9 || exit 1
-    n=$(( $(ack_last "$1") + 1 ))
-    ev="$(ack_sign "$1" "$2" "$3" "n=$n" ${4:+"agent=$4"} "expiration=$(( $(date +%s) + MAILBOX_EXP_ACK ))")" || exit 1
+    last="$(ack_last "$1")"; n=$((last + 1)); word="${3:-$ARRIVED}"; agent="${4:-}"
+    # Read here, behind the lock: read before it, an old word could go out above a newer one.
+    [[ -n "$3" ]] || for file in "$ACKS/out/$1-$last" "$ACKS/out/$1-$last.sent"; do
+        [[ -f "$file" ]] && IFS=$'\t' read -r word agent < <(jq -r 'def tag($n): first(.tags[] | select(.[0] == $n))[1] // "";
+            [tag("ack"), tag("agent")] | @tsv' "$file")
+    done
+    ev="$(ack_sign "$1" "$2" "$word" "n=$n" ${agent:+"agent=$agent"} "expiration=$(( $(date +%s) + MAILBOX_EXP_ACK ))")" || exit 1
     printf '%s\n' "$ev" > "$ACKS/tmp/$1-$n" && mv "$ACKS/tmp/$1-$n" "$ACKS/out/$1-$n" || exit 1
     printf '%s' "$ev"
 )
@@ -1177,8 +1190,6 @@ cmd_list() {
     return 0
 }
 
-# Seen, without printing it and without a read receipt: for mail already handled
-# some other way. A receipt says the bytes were shown, and these were not.
 # For the agent beside us: only it knows that a turn has ended without an answer (`left`),
 # or how it stands. Which word is due when is its business; here nothing is decided.
 cmd_ack() {
@@ -1195,6 +1206,8 @@ cmd_ack() {
     say "told $(reg_name "$author"): $2${4:+, $4}  ($(name_of "$f"))"
 }
 
+# Seen, without printing it and without a read receipt: for mail already handled
+# some other way. A receipt says the bytes were shown, and these were not.
 cmd_mark_read() {
     local id f n=0
     if [[ "${1:-}" == --all ]]; then
@@ -1661,6 +1674,342 @@ cmd_watch() {
     done
 }
 
+# ─────────────────────────────────────────────────────────── run ─────────────
+# For an agent that works by letters: one program that stays up beside it. It takes in what
+# comes, sends what lies in the outbox, asks how it stands with a letter nobody has said
+# anything about, answers when it is asked, and prints a line of JSON for all of it. What a
+# letter means is not its business.
+#
+# The lines are made from what lies on the disk, never from what is just being done: so a
+# letter sent by a `send` beside it, or while it was not running, gets its line too. A line
+# is printed first and noted in .run/said after: killed in between it comes twice, and none
+# is ever missing.
+#
+# nak does not say that its relay is gone, and comes back late. And when it comes back by
+# itself, or missed the relay's sign-in at its start, it asks only for what is signed from
+# then on: what was stored before never comes, and nothing says so. So `run` sends itself a
+# passing-only event through the relay (kind 23838, nobody stores it), dated a minute before
+# the stream began: it comes out of the stream, or the stream is ended and another one begun.
+# One that is whole begins with all the relay holds for us, whenever it was signed: no fetch
+# is needed beside it.
+declare -A OPEN=() ASK_DUE=() ACKED=() ANSWERED=()      # by a letter's NAME
+STREAM=(); BEGAN=(); PULSER=(); THERE=(); ALIVE=(); HEARD=(); PULSED=(); TRIED=(); NEXT=()      # by a relay's number
+now=0; WAKE=""; RUN_AGAIN=1; OUT_NEXT=0; RELAY_WORD=""
+
+run_line() { printf '%s\n' "$1" >&3 || exit 1; }
+run_note() { printf '%s\n' "$1" >> "$RUN/said"; }
+run_time() { printf -v now '%(%s)T' -1; }
+run_worked() { # `now` anew. What `run` itself needed since then, to take in or to send, is no time in which a relay was silent.
+    local i since=$now
+    run_time
+    for i in "${!TRIED[@]}"; do (( ! TRIED[i] )) || TRIED[i]=$((TRIED[i] + now - since)); done
+}
+
+# --- its streams, one for each relay
+stream_read() { # <relay's number> <pid of its nak> ; events on stdin
+    # Each into a file, and only its name into the pipe: above 4096 bytes two writers mix.
+    local line part="" n=0 rc name
+    while :; do
+        rc=0; IFS= read -r -t 5 line || rc=$?
+        if (( rc == 0 )); then
+            n=$((n+1)); name="$1.$2.$n"
+            printf '%s\n' "$part$line" > "$RUN/in/$name" && printf '%s %s\n' "$1" "$name" >&"$WAKE"
+            part=""
+        elif (( rc > 128 )); then part+="$line"; kill -0 "$$" 2>/dev/null || break    # `run` was killed hard
+        else break; fi
+    done
+    kill "$2" 2>/dev/null
+    printf '%s end.%s\n' "$1" "$2" >&"$WAKE"
+}
+stream_start() { # <relay's number>
+    local out
+    exec {out}< <(exec nak req --auth --stream -k "$KIND_MESSAGE" -k "$KIND_ACK" -k "$KIND_PROBE" \
+        --tag "p=$MY_PUBKEY" "${RELAY_URLS[$1]}" </dev/null 2>/dev/null 3>&- 8>&-)
+    STREAM[$1]=$!
+    stream_read "$1" "${STREAM[$1]}" <&"$out" 3>&- 8>&- &
+    exec {out}<&-
+    BEGAN[$1]=$((now - 60)); ALIVE[$1]=0; HEARD[$1]=0; TRIED[$1]=0; PULSED[$1]=0; NEXT[$1]=$((now + MAILBOX_RETRY))
+}
+stream_stop() { # <relay's number>
+    [[ -z "${STREAM[$1]}" ]] || kill "${STREAM[$1]}" 2>/dev/null
+    STREAM[$1]=""; THERE[$1]=0
+}
+stream_pulse() { # <relay's number>
+    # $now in it: two of the same date would be one event, and nak hands that out once.
+    timeout --kill-after=2 "$((3 * MAILBOX_RETRY))" nak event --auth -k "$KIND_PROBE" --tag "p=$MY_PUBKEY" --created-at "${BEGAN[$1]}" -c "$now" \
+        "${RELAY_URLS[$1]}" </dev/null >/dev/null 2>&1 3>&- 8>&- &
+    PULSER[$1]=$!; PULSED[$1]=$now
+    (( TRIED[$1] )) || { TRIED[$1]=$now; (( ! HEARD[$1] )) || ALIVE[$1]=0; }
+}
+# HEARD: when something from before it began last came out of it, our pulse or what was stored.
+# TRIED: since when we try it and hear nothing like that. ALIVE: did anything else come meanwhile?
+run_streams() {
+    local i there=0 unknown=0 word=""
+    for i in "${!RELAY_URLS[@]}"; do
+        if [[ -z "${STREAM[$i]}" ]]; then
+            (( now < NEXT[i] )) || stream_start "$i"
+        elif (( TRIED[i] && now - TRIED[i] >= 3 * MAILBOX_RETRY )); then
+            stream_stop "$i"; THERE[i]=${ALIVE[i]}       # it skips something, but its relay is there
+        elif (( TRIED[i] ? now - PULSED[i] >= (MAILBOX_RETRY + 1) / 2 : now - HEARD[i] >= MAILBOX_PULSE )) \
+             && ! kill -0 "${PULSER[$i]:-none}" 2>/dev/null; then stream_pulse "$i"
+        fi
+        case "${THERE[$i]}" in 1) there=1 ;; "") unknown=1 ;; esac
+    done
+    if (( there )); then [[ "$RELAY_WORD" != away ]] || word=back
+    elif (( ! unknown )); then [[ "$RELAY_WORD" == away ]] || word=away; fi
+    [[ -n "$word" ]] || return 0
+    run_line "{\"line\":\"relay\",\"state\":\"$word\",\"at\":$now}"
+    RELAY_WORD="$word"; printf '%s\n' "$word" > "$RUN/relay"
+}
+
+# --- what came
+run_in() { # <file in .run/in> ...
+    local n=0 dup=0 bad=0 failed=0 over=0 name id ev i asked=()
+    claim_lock
+    [[ "$CLAIM_LAST" == "$CLAIM_ME" ]] || { held_load; held_names; }
+    for name; do
+        ev="$(<"$RUN/in/$name")"
+        # Most of what a new stream begins with is held already: seen without any program.
+        if [[ "$ev" =~ \"id\":\"([0-9a-f]{64})\" ]] && ! held "${BASH_REMATCH[1]}"; then
+            id="${BASH_REMATCH[1]}"
+            case "$(jq -r .kind <<<"$ev" 2>/dev/null)" in
+                "$KIND_MESSAGE") letter_take "$id" "$ev" ;;
+                "$KIND_ACK")     ack_take "$id" "$ev" ;;
+                "$KIND_PROBE")   asked+=( "$ev" ) ;;
+            esac
+        fi
+        rm -f "$RUN/in/$name"
+    done
+    claim_free
+    for ev in ${asked[@]+"${asked[@]}"}; do run_asked "$ev"; done
+    # One could not be written: it is still on the relay, and the next stream begins with it.
+    (( failed )) && for i in "${!RELAY_URLS[@]}"; do stream_stop "$i"; NEXT[i]=$((now + MAILBOX_RETRY)); done
+    return 0
+}
+
+# Somebody asks how it stands with a letter. The last ACK once more, one number higher, and
+# only to the one who wrote that letter: anybody else hears nothing, and so does one who asks
+# about a letter we do not have.
+run_asked() { # <event>
+    local letter author file f=""
+    author="$(jq -r .pubkey <<<"$1")"
+    letter="$(jq -r 'first(.tags[] | select(.[0] == "e"))[1] // ""' <<<"$1")"
+    [[ "$letter" =~ ^[0-9a-f]{64}$ && -n "$(reg_name "$author")" ]] || return 0      # our own pulse has no "e"
+    while IFS= read -r file; do
+        [[ -f "$file" && "$(name_of "$file")" == "$letter" && "$(head_of "$file" X-Nostr-Pubkey)" == "$author" ]] && f="$file"
+    done < <(find "$INBOX/new" "$INBOX/cur" -type f -name "*.$letter.*"
+             grep -rlxF -- "X-Mailbox-First: $letter" "$INBOX/new" "$INBOX/cur" 2>/dev/null)
+    [[ -n "$f" ]] && printf '%s' "$1" | nak_verify || return 0
+    nak_ack "$letter" "$author" "" >/dev/null 2>&1 || warn "asked about ${letter:0:8}, but the answer could not be sent${PUBLISH_WHY:+: $PUBLISH_WHY}"
+}
+
+# --- its lines
+# "<in|out|got|put><TAB><file's name><TAB><its path>" -> "<key><TAB><path>" of what has no line
+# yet. An ACK that came counts only above the highest one said before.
+run_unsaid() {
+    awk -F'\t' -v said="$RUN/said" '
+        function top(letter, n) { if (!(letter in high) || n + 0 > high[letter]) { high[letter] = n + 0; return 1 } return 0 }
+        BEGIN { while ((getline key < said) > 0) { done[key] = 1; if (key ~ /^got\./) { split(substr(key, 5), k, "-"); top(k[1], k[2]) } } }
+        { split($2, f, "."); key = $1 "." f[2] }
+        $1 == "put" { if ($2 !~ /^[0-9a-f]+-[0-9]+\.sent$/) next; key = "put." f[1] }
+        $1 == "got" { if (split(f[3], part, "-") != 4 || !top(part[2], part[4])) next; key = "got." part[2] "-" part[4] }
+        !(key in done) { done[key] = 1; print key "\t" $3 }'
+}
+letter_line() { # <file> <in|out> <at> -> its line; nothing for one from before the envelope
+    jq -Rsc --arg way "$2" --argjson at "$3" 'split("\n\n") as $parts | ($parts[0] | split("\n")) as $head
+        | ($parts[1:] | join("\n\n") | rtrimstr("\n")) as $body
+        | def of($n): first($head[] | select(startswith($n + ": ")) | .[($n | length) + 2:]) // null;
+        select(of("X-Mailbox-Exp") != null)
+        | {line: "letter", way: $way, to: (of("To") | split(" ")[0]), from: (of("From") | split(" ")[0]), be: of("X-Mailbox-Type"),
+           id: of("X-Nostr-Event-Id"), first: of("X-Mailbox-First"),
+           cause: (of("In-Reply-To") | if . == null then . else ltrimstr("<") | rtrimstr("@nostr>") end),
+           trace: of("X-Mailbox-Trace"), at: $at, channel: "nostr", exp: (of("X-Mailbox-Exp") | tonumber), cont: of("X-Mailbox-Cont"),
+           msg: ($body | (try fromjson catch null) | if type == "object" then . else $body end), sig: of("X-Nostr-Sig")}
+        | with_entries(select(.value != null))' "$1"
+}
+ack_line() { # <file> <in|out> -> its line
+    jq -c --arg way "$2" --slurpfile reg "$MAILBOX_REGISTRY" 'def tag($n): first(.tags[] | select(.[0] == $n))[1] // null;
+        def name: . as $hex | first($reg[0] | to_entries[] | select(.value.pubkey_hex == $hex) | .key) // null;
+        def number: if . == null then . else tonumber end;
+        {line: "ack", way: $way, id: tag("e"), n: (tag("n") | number), state: (tag("ack") | if . == "delivered" then "arrived" else . end),
+         agent: tag("agent"), from: (.pubkey | name), to: (tag("p") | name), at: .created_at, exp: (tag("expiration") | if . != null and test("\\A[0-9]{1,12}\\z") then tonumber else null end), sig: .sig}
+        | with_entries(select(.value != null))' "$1"
+}
+run_old() { # <letter's id> -> it lies here and is from before the envelope: no line for it, so none for its ACKs
+    local f line
+    while f="$(find "$INBOX/new" "$INBOX/cur" "$SENT/cur" -maxdepth 1 -type f -name "*.$1.*" -print -quit 2>/dev/null)"; [[ -n "$f" ]]; do
+        line="$(letter_line "$f" in 0 2>/dev/null)" && { [[ -z "$line" ]]; return; }
+        [[ ! -f "$f" ]] || return 1            # else read by someone just now, so it is called differently
+    done
+    return 1
+}
+run_look() { # a line for everything that lies there and has none yet
+    local key path way at line acks=() f
+    printf x > "$RUN/looked"
+    # The ACKs are listed before the letters and said after them: so a letter comes before its ACK.
+    mapfile -t acks < <({ find "$ACKS/cur" -maxdepth 1 -type f -printf 'got\t%f\t%p\n'; find "$ACKS/out" -maxdepth 1 -type f -printf 'put\t%f\t%p\n'; } \
+        | LC_ALL=C sort -t- -k1.5,1.14n -k4,4n -k2,2n | run_unsaid)
+    while IFS=$'\t' read -r key path; do
+        way="${key%%.*}"; at="${path##*/}"; at="${at%%.*}"
+        if ! line="$(letter_line "$path" "$way" "$at" 2>/dev/null)"; then
+            # Read by someone just now, so it is called differently: the next look finds it.
+            if [[ -f "$path" ]]; then warn "no line can be made of $path"; else RUN_AGAIN=1; fi
+            continue
+        fi
+        if [[ -n "$line" ]]; then run_line "$line"; run_know "$way" < <(run_heads "$path" 2>/dev/null); fi
+        run_note "$key"
+    done < <({ find "$INBOX/new" "$INBOX/cur" -maxdepth 1 -type f -printf 'in\t%f\t%p\n'; find "$SENT/cur" -maxdepth 1 -type f -printf 'out\t%f\t%p\n'; } \
+        | LC_ALL=C sort -t$'\t' -k2,2n | run_unsaid)
+    for line in ${acks[@]+"${acks[@]}"}; do
+        key="${line%%$'\t'*}"; path="${line#*$'\t'}"; way=out
+        at="${key#*.}"; at="${at%-*}"
+        if [[ "$key" == got.* ]]; then way=in; ACKED[$at]=1; fi
+        if run_old "$at"; then run_note "$key"; continue; fi
+        line="$(ack_line "$path" "$way")" || { warn "no line can be made of $path"; continue; }
+        run_line "$line"; run_note "$key"
+    done
+    for f in "$RUN/not_sent/"*; do
+        [[ -f "$f" ]] && run_line "$(<"$f")" && rm -f "$f"
+    done
+}
+
+# --- asking
+run_heads() { # <file> ... -> NAME, TO, END, CONT, CAUSE and FILE of each with an end; "-": it has none
+    awk 'function given(value) { return value == "" ? "-" : value }
+        FNR == 1 { head = 1; id = first = to = end = cont = cause = "" }
+        head && $1 == "To:"               { to = $2 }
+        head && $1 == "In-Reply-To:"      { cause = $2; gsub(/^<|@nostr>$/, "", cause) }
+        head && $1 == "X-Mailbox-Exp:"    { end = $2 }
+        head && $1 == "X-Mailbox-Cont:"   { cont = $2 }
+        head && $1 == "X-Mailbox-First:"  { first = $2 }
+        head && $1 == "X-Nostr-Event-Id:" { id = $2 }
+        head && $0 == "" { head = 0; if (end != "") print (first != "" ? first : id) "\t" to "\t" end "\t" given(cont) "\t" given(cause) "\t" FILENAME }' "$@"
+}
+run_know() { # <in|out> ; run_heads on stdin
+    local name to end cont cause path at was
+    while IFS=$'\t' read -r name to end cont cause path; do
+        if [[ "$1" == in ]]; then [[ "$cause" == - ]] || ANSWERED[$cause]=1; continue; fi
+        was="${OPEN[$name]:-0 0}"; was="${was#* }"; was="${was%% *}"       # sent anew: the later end counts
+        [[ "${path##*:2,}" != *T* ]] && (( end > now && end > was )) || continue
+        [[ "$cont" == - && -n "${ACKED[$name]:-}" ]] && continue
+        at="$(stat -c %Y "$path" 2>/dev/null)" || at="$now"      # when a relay took it
+        OPEN[$name]="$at $end $cont $to"; ASK_DUE[$name]="$at"       # `run_asking` works out when
+    done
+}
+run_asking() {
+    local name at end cont to count last hex ev
+    [[ " ${THERE[*]} " == *" 1 "* ]] || return 0
+    for name in "${!OPEN[@]}"; do
+        (( now >= ${ASK_DUE[$name]} )) || continue
+        read -r at end cont to <<<"${OPEN[$name]}"
+        count=0; last="$at"; [[ -f "$RUN/asked/$name" ]] && read -r count last < "$RUN/asked/$name"
+        if (( end <= now )) || [[ "$cont" == - && -n "${ACKED[$name]:-}" || "$cont" != - && -n "${ANSWERED[$name]:-}" ]]; then
+            unset "OPEN[$name]" "ASK_DUE[$name]"; rm -f "$RUN/asked/$name"; continue
+        fi
+        if [[ -z "${ACKED[$name]:-}" ]] && (( count == MAILBOX_ASK_TIMES )); then
+            run_line "{\"line\":\"nobody\",\"id\":\"$name\",\"to\":\"$to\",\"at\":$now}"
+            count=$((count + 1)); printf '%s %s\n' "$count" "$last" > "$RUN/asked/$name"
+        fi
+        # After `nobody`: one without an answer to wait for is asked about no more.
+        if [[ "$cont" == - ]] && (( count > MAILBOX_ASK_TIMES )); then ASK_DUE[$name]="$end"; continue; fi
+        if [[ -n "${ACKED[$name]:-}" ]] || (( count > MAILBOX_ASK_TIMES )); then
+            if (( now < last + MAILBOX_ASK_OPEN )); then ASK_DUE[$name]=$((last + MAILBOX_ASK_OPEN)); continue; fi
+        elif (( now < last + MAILBOX_ASK_AFTER )); then ASK_DUE[$name]=$((last + MAILBOX_ASK_AFTER)); continue; fi
+        hex="$(jq -r --arg n "$to" '.[$n].pubkey_hex // empty' "$MAILBOX_REGISTRY")"
+        # It counts only if a relay took the question.
+        if [[ -n "$hex" ]] && ev="$(nak_sign -k "$KIND_PROBE" --tag "e=$name" --tag "p=$hex" -c "")" && publish_to "$to" "$ev" >/dev/null 2>&1; then
+            [[ -n "${ACKED[$name]:-}" ]] || (( count > MAILBOX_ASK_TIMES )) || count=$((count + 1))
+            printf '%s %s\n' "$count" "$now" > "$RUN/asked/$name"
+            ASK_DUE[$name]="$now"        # the next look works out when it is asked about again
+        else ASK_DUE[$name]=$((now + MAILBOX_RETRY)); run_doubt; fi
+    done
+}
+
+# --- sending
+run_doubt() { local i; for i in "${!RELAY_URLS[@]}"; do HEARD[i]=0; done; }     # something could not be sent: try the relays now
+run_outbox() {
+    local f rc there=0
+    (( now >= OUT_NEXT )) || return 0
+    [[ " ${THERE[*]} " == *" 1 "* ]] && there=1 || OUT_NEXT=$((now + MAILBOX_RETRY))
+    for f in "$OUTBOX/cur/"*; do
+        [[ -f "$f" ]] || continue
+        (( there )) || envelope_over < "$f" || continue       # its end needs no relay
+        outbox_take "$f" || continue
+        rc=0; outbox_send 2>/dev/null || rc=$?
+        exec {OUT_LOCK}<&-
+        (( rc == RC_TIMEOUT )) || continue
+        OUT_NEXT=$((now + MAILBOX_RETRY)); run_doubt
+        (( ${#RELAY_URLS[@]} > 1 )) || break
+    done
+}
+
+run_end() {
+    local pid
+    trap '' TERM INT HUP PIPE
+    for pid in ${STREAM[@]+"${STREAM[@]}"} ${PULSER[@]+"${PULSER[@]}"}; do [[ -z "$pid" ]] || kill "$pid" 2>/dev/null; done
+    wait
+    rm -rf "$RUN/in"
+}
+run_changed() { # has one of its folders changed since the last look?
+    local folder
+    for folder in "$INBOX/new" "$INBOX/cur" "$SENT/cur" "$ACKS/cur" "$ACKS/out" "$RUN/not_sent"; do
+        [[ "$folder" -nt "$RUN/looked" ]] && return 0
+    done
+    return 1
+}
+run_heard() { # <relay's number> <file in .run/in, or end.PID> ; in cmd_run's `files`
+    if [[ "$2" == end.* ]]; then
+        [[ "${2#end.}" == "${STREAM[$1]}" ]] && stream_stop "$1"
+        return 0
+    fi
+    files+=( "$2" )
+    [[ "$2" == "$1.${STREAM[$1]}."* ]] || return 0
+    THERE[$1]=1; ALIVE[$1]=1
+    # What was signed since it began comes out of one that skipped the rest, too: it says only that the relay is there.
+    [[ "$(<"$RUN/in/$2")" =~ \"created_at\":([0-9]+) ]] && (( BASH_REMATCH[1] <= BEGAN[$1] )) && { HEARD[$1]=$now; TRIED[$1]=0; }
+    return 0
+}
+cmd_run() {
+    local i name files rc line part=""
+    (( ENVELOPE )) || die "\`run\` is there only with MAILBOX_ENVELOPE=1"
+    [[ $# == 0 ]] || die "usage: mailbox run"
+    md_init
+    mkdir -p "$RUN"/{not_sent,asked} "$ACKS/out"; printf '*\n' > "$RUN/.gitignore"
+    exec 8> "$RUN/lock"
+    flock -n 8 || die_rc "$RC_LOCKED" "another \`mailbox run\` is running for $MAILBOX_AVATAR"
+    exec 3>&1 1>&2                 # 3: the lines, and nothing else
+    set +e
+    trap 'exit 0' TERM INT HUP; trap 'exit 1' PIPE; trap run_end EXIT
+    rm -rf "$RUN/in" "$RUN/wake"; mkdir "$RUN/in" && mkfifo "$RUN/wake" && exec {WAKE}<> "$RUN/wake" || die "$RUN cannot be written"
+    [[ -s "$RUN/said" && -n "$(tail -c1 "$RUN/said")" ]] && echo >> "$RUN/said"       # killed while it wrote
+    [[ -f "$RUN/said" ]] || : > "$RUN/said"
+    [[ -f "$RUN/relay" ]] && RELAY_WORD="$(<"$RUN/relay")"
+    run_time
+    for i in "${!RELAY_URLS[@]}"; do STREAM[i]=""; PULSER[i]=""; THERE[i]=""; ALIVE[i]=0; HEARD[i]=0; PULSED[i]=0; TRIED[i]=0; NEXT[i]=0; done
+    while IFS= read -r name; do ACKED[$name]=1; done < <(find "$ACKS/cur" -type f -name '*.ack-*' -printf '%f\n' | cut -d- -f2)
+    run_know in < <(find "$INBOX/new" "$INBOX/cur" -maxdepth 1 -type f -print0 | xargs -0r bash -c "$(declare -f run_heads); run_heads \"\$@\"" _)
+    run_know out < <(find "$SENT/cur" -maxdepth 1 -type f -print0 | xargs -0r bash -c "$(declare -f run_heads); run_heads \"\$@\"" _)
+    while :; do
+        # Looked at once more after each change: two of them can carry the same time.
+        if (( RUN_AGAIN )) || run_changed; then
+            if run_changed; then RUN_AGAIN=1; else RUN_AGAIN=0; fi
+            run_look
+        fi
+        run_streams; run_outbox; run_asking; run_worked
+        files=()
+        rc=0; IFS= read -r -t 1 -u "$WAKE" line || rc=$?
+        run_time
+        part+="$line"              # its second can be over in the middle of a line
+        if (( rc == 0 )); then
+            read -r i name <<<"$part"; part=""
+            run_heard "$i" "$name"
+            while (( ${#files[@]} < 10 )) && read -t 0 -u "$WAKE" && read -r -u "$WAKE" i name; do run_heard "$i" "$name"; done
+            (( ${#files[@]} )) && run_in "${files[@]}"
+        fi
+        run_worked
+    done
+}
+
 # When sourced (e.g. by tests) define the functions but do not dispatch.
 [[ "${BASH_SOURCE[0]}" == "${0}" ]] || return 0
 
@@ -1675,9 +2024,10 @@ case "${1:-doctor}" in
     delete)   shift; cmd_delete "$@" ;;
     mark-read) shift; cmd_mark_read "$@" ;;
     ack)      shift; cmd_ack "$@" ;;
+    run)      shift; cmd_run "$@" ;;
     wait)     shift; cmd_wait "$@" ;;
     watch)    shift; cmd_watch "$@" ;;
     team)     shift; cmd_team "$@" ;;
     -h|--help|help) sed -n '2,/^# WHICH RELAY/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' ;;
-    *) die "unknown command '$1' (doctor|contacts|fetch|list|read|mark-read|ack|send|reply|delete|wait|watch|team)" ;;
+    *) die "unknown command '$1' (doctor|contacts|fetch|list|read|mark-read|ack|run|send|reply|delete|wait|watch|team)" ;;
 esac
