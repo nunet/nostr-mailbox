@@ -238,8 +238,10 @@ its `first`, else its own id. Answers and ACKs point to the name, so it does not
 which of the two arrived.
 
 **Nothing is lost when no relay is there.** `send` puts the letter into `mail/.Outbox`
-first and takes it out once a relay has it. Exit 3 says that nobody was there: the letter
-is kept and goes out later. Exit 4 says that a relay refused it: it is not kept.
+first and takes it out once a relay has it. Exit 7 says that the letter is kept, because
+nobody was there or it could not be archived: `mailbox run` sends it as soon as it can, so
+do not send it again. Exit 4 says that a relay refused it: it is not kept.
+`mailbox list --all` shows what is kept, `mailbox delete ID` takes it back.
 
 **ACKs carry a state and a number.** `arrived` is sent by `fetch` and `run`, `read` by the
 first `read`. The agent itself can say how it stands with a letter, for example that its
@@ -250,7 +252,9 @@ mailbox ack <id> arrived|read|left [--agent WORD]
 ```
 
 The number goes up with each ACK for a letter, so a late one never replaces a newer one.
-An ACK is not kept to go out later.
+An ACK is not kept to go out later. The numbers are read from `mail/.Acks/out`: whatever
+tidies up there has to keep the highest one of each letter. Without it they begin again at
+1, and the sender takes no notice until they have passed the old one.
 
 ### `mailbox run`
 
@@ -258,6 +262,10 @@ One process for each mailbox; a second one ends with exit 6. It listens to all r
 takes letters in as they come, sends what lies in the outbox, and prints one line of JSON
 on stdout for each thing that happens. Everything else it says goes to stderr. SIGTERM
 ends it. The other commands work beside it, and what they do gets its line here too.
+
+One program at a time takes letters in. A `fetch` that waits for another one longer than
+`MAILBOX_RELAY_TIMEOUT` and 10 seconds ends with exit 6 and names the lock; `run` says so
+on stderr and tries again. Nothing is lost by it: the letters are still on the relay.
 
 | `line` | When | Fields besides `at` |
 |---|---|---|

@@ -7,7 +7,7 @@
 #
 # Its parts need nothing of each other: each has relays and mailboxes of its own, and four
 # run side by side. PART: off, story, refused, once, names, order, kept, killed, no, acks, run,
-# again, away, long, asks;
+# again, away, long, asks, mishap;
 # without one, all.
 # SKIPS (exit 0, and says so) without GATED_RELAY, as two-relays.sh does.
 #
@@ -24,7 +24,7 @@ PY="${RELAY_PYTHON:-python3}"
 P1="${RELAY_TEST_PORT:-17480}"; P2=$((P1 + 1))     # a run of several parts takes two for each
 
 if [[ $# -ne 1 ]]; then
-    (( $# )) || set -- off story refused once names order kept killed no acks run again away long asks
+    (( $# )) || set -- off story refused once names order kept killed no acks run again away long asks mishap
     out="$(mktemp -d)"; trap 'rm -rf "$out"' EXIT
     n=0; rc=0; declare -A PID
     for part; do
@@ -35,7 +35,7 @@ if [[ $# -ne 1 ]]; then
     (( rc )) && echo "NOT ALL GOOD" || echo "all parts good"
     exit "$rc"
 fi
-[[ "$1" =~ ^(off|story|refused|once|names|order|kept|killed|no|acks|run|again|away|long|asks)$ ]] || { echo "no part $1"; exit 2; }
+[[ "$1" =~ ^(off|story|refused|once|names|order|kept|killed|no|acks|run|again|away|long|asks|mishap)$ ]] || { echo "no part $1"; exit 2; }
 ONE="ws://127.0.0.1:$P1"; TWO="ws://127.0.0.1:$P2"
 T="$(mktemp -d)"
 export HOME="$T/home"; mkdir -p "$HOME"   # nak keeps state in ~/.config/nak
@@ -80,7 +80,7 @@ raw() { local n ev   # <id> <relay>: as it lies there. nak can miss the relay's 
     for n in 1 2 3; do ev="$(NOSTR_SECRET_KEY="${K[b]}" timeout 15 nak req --auth -k 3838 -i "$1" "$2" </dev/null 2>/dev/null | head -1)"
         [[ -z "$ev" ]] || { printf '%s\n' "$ev"; return; }; done; }
 tags() { jq -c "[.tags[] | select(.[0] == \"$2\")]" <<<"$1"; }                # <event> <name>
-file() { find "$T/$1/mail/$2" -type f -name "*.$3.*" 2>/dev/null | head -1; } # <who> <"."|.Sent> <id>
+file() { find "$T/$1/mail/$2" -name tmp -prune -o -type f -name "*.$3.*" -print 2>/dev/null | head -1; } # <who> <"."|.Sent> <id>: one that is wholly there
 top() { sed '/^$/q' "$1"; }                                                    # a file's headers
 has() { grep -qxF -- "$2" <<<"$(top "$1")"; }                                       # <file> <whole line>
 
@@ -124,6 +124,10 @@ old="$(sent "$(mb a send b --subject "of one that has it off" "text")")"
 envelope=1
 answer="$(sent "$(mb b reply "$over" "text")")"      # b took it while it was off: its archive names no story
 is    "on: an answer to one from before names it as the root" "$(tags "$(raw "$answer" "$ONE")" e)" "[[\"e\",\"$over\",\"\",\"root\"]]"
+envelope=""; answer="$(sent "$(mb b reply "$over" "text")")"; envelope=1      # and so does b's own archive
+anew="$(sent "$(mb b send a --first "$answer" "text")")"; mb a fetch >/dev/null
+is    "on: an answer from before, sent anew, names it too"    "$(tags "$(raw "$anew" "$ONE")" e)" "[[\"e\",\"$over\",\"\",\"root\"]]"
+check "  and is taken in"                                     "$([[ -n "$anew" && -n "$(file a . "$anew")" ]]; echo $?)"
 out="$(mb b fetch)"
 check "on: a letter without an end is refused"                "$(grep -q "REJECTED ${old:0:8}: its envelope is not in order" <<<"$out" && [[ -z "$(file b . "$old")" ]]; echo $?)"
 }
@@ -269,6 +273,7 @@ kept() { sed -n 's/.*letter to [a-c]  (\([0-9a-f]\{64\}\)) -- it is kept.*/\1/p'
 later() { # <who> <file>: one that was kept goes out. 9: another program has it
     ( export AVATAR_ROOT="$T/$1" NOSTR_MAILBOX_NSEC="${K[$1]}" NOSTR_MAILBOX_RELAY="$via" MAILBOX_ENVELOPE=1
       source "$program"; [[ -z "${unarchived:-}" ]] || archive_sent() { return 1; }
+      [[ -z "${mishap:-}" ]] || eval "$mishap"
       md_init; outbox_take "$2" || exit 9
       outbox_send || { rc=$?; echo "$PUBLISH_WHY"; exit "$rc"; } ) 2>&1; }
 
@@ -291,7 +296,7 @@ for _ in $(seq 100); do [[ -s "$T/silent" ]] && break; sleep 0.1; done
 # --- nobody there: the letter is kept and goes out later --------------------------------------------------
 part_kept() {
 via="$NOBODY"; out="$(mb a send b --subject s "one")"; rc=$?; one="$(kept "$out")"; f="$(waiting a)"
-check "nobody there: exit 3, and it says that it is kept"     "$([[ "$rc" == 3 && -n "$one" ]] && grep -q 'NOT SENT YET' <<<"$out"; echo $?)"
+check "nobody there: exit 7, and it says that it is kept"     "$([[ "$rc" == 7 && -n "$one" ]] && grep -q 'NOT SENT YET' <<<"$out"; echo $?)"
 check "the signed letter is in the outbox, not in .Sent"      "$([[ "$f" == "$T/a/mail/.Outbox/cur/"*".$one" && "$(jq -r .id "$f")" == "$one" && "$(archived a)" == 0 ]]; echo $?)"
 later a "$f" >/dev/null; rc=$?
 check "still nobody there: it stays"                          "$([[ "$rc" == 3 && -s "$f" && "$(archived a)" == 0 ]]; echo $?)"
@@ -324,12 +329,72 @@ is    "  and the relay never got it"                          "$got" "$two"
 
 question="$(sent "$(mb b send a "to a")")"; mb a fetch >/dev/null
 via="$NOBODY"; out="$(mb a reply "$question" "an answer")"; rc=$?; answer="$(kept "$out")"
-check "an answer is kept too, and what it answers is marked"  "$([[ "$rc" == 3 && -n "$answer" && "$(file a . "$question")" == *":2,SR" ]]; echo $?)"
+check "an answer is kept too, and what it answers is marked"  "$([[ "$rc" == 7 && -n "$answer" && "$(file a . "$question")" == *":2,SR" ]]; echo $?)"
 via="$ONE"; anew="$(sent "$(mb a send b --first "${answer:0:12}" "an answer")")"; later a "$(waiting a)" >/dev/null
 is    "  later it still says what it answers"                 "$(tags "$(raw "$answer" "$ONE")" e)" "[[\"e\",\"$question\",\"\",\"root\"]]"
 is    "  so does one sent anew while the first lay there"     "$(tags "$(raw "$anew" "$ONE")" e)" "[[\"e\",\"$question\",\"\",\"root\"]]"
 for _ in 1 2 3; do mb b fetch >/dev/null; [[ -n "$(file b . "$answer")$(file b . "$anew")" ]] && break; done    # now and then nak does not sign in
 check "  and b has the two once"                              "$([[ -n "$answer" && -n "$anew" && "$(find "$T/b/mail" -type f \( -name "*.$answer.*" -o -name "*.$anew.*" \) -not -path '*/.Acks/*' | wc -l)" == 1 ]]; echo $?)"
+}
+
+# --- a mistake of a moment takes no letter away; what is kept is seen, and can be taken back ----------------
+part_mishap() {
+list="$T/a/tools/nostr-mailbox/registry.json"; cp "$list" "$T/whole"; box="$T/a/mail/.Outbox/cur"; all=()
+leave() { via="$NOBODY"; id="$(kept "$(mb a send "$@")")"; via="$ONE"; f="$(find "$box" -name "*.${id:-none}")"; }     # one more is kept -> id, f
+stays() { echo "$rc $([[ -n "$f" && -s "$f" ]] && echo there || echo gone)"; }
+leave b "one"; all+=( "$id" ); mishap='head -c 60 "$T/whole" > "$MAILBOX_REGISTRY"' later a "$f" >/dev/null; rc=$?; cp "$T/whole" "$list"
+is    "the registry is cut short just then: it stays"         "$(stays)" "3 there"
+leave b "two"; all+=( "$id" ); mishap=': > "$MAILBOX_REGISTRY"' later a "$f" >/dev/null; rc=$?; cp "$T/whole" "$list"
+is    "the registry is empty just then: it stays"             "$(stays)" "3 there"
+leave b "three"; all+=( "$id" ); mishap='jq() { return 5; }' later a "$f" >/dev/null; rc=$?
+is    "jq fails just then: it stays"                          "$(stays)" "3 there"
+leave b "four"; all+=( "$id" ); reads a "$ONE"; jq '.b.relays = ["elsewhere"]' "$T/whole" > "$list"; via=""; later a "$f" >/dev/null; rc=$?; via="$ONE"; cp "$T/whole" "$list"
+is    "none of our relays is one they read just then: it stays" "$(stays)" "1 there"
+for f in "$box"/*; do later a "$f" >/dev/null; done
+for _ in 1 2 3; do mb b fetch >/dev/null; got=""; for id in "${all[@]}"; do [[ -n "$(file b . "${id:-none}")" ]] && got+=x; done; [[ "$got" == xxxx ]] && break; done
+is    "  and all four go out once it is over"                 "$got $(waiting a | wc -l)" "xxxx 0"
+
+for what in empty zeros; do
+    leave b "$what"; if [[ "$what" == empty ]]; then : > "$f"; else head -c 300 /dev/zero > "$f"; fi
+    later a "$f" >/dev/null; rc=$?
+    is "its file is damaged ($what): gone, and \`run\` hears that it is lost" "$rc $([[ -e "$f" ]]; echo $?) $(jq -r '[.id, .why] | join(" ")' "$T/a/mail/.run/not_sent/${id:-none}" 2>&1)" "4 1 $id its file is damaged, the letter is lost"
+done
+mkdir "$T/nosync"; printf '#!/bin/sh\nexit 1\n' > "$T/nosync/sync"; chmod +x "$T/nosync/sync"; via="$NOBODY"
+out="$(PATH="$T/nosync:$PATH" mb a send b "text")"; rc=$?; via="$ONE"
+is    "the disk does not take it: exit 1, and it is not kept"  "$rc $(waiting a | wc -l) $(grep -c 'NOT SENT: .*cannot be written' <<<"$out")" "1 0 1"
+leave b "text"; mishap='nak_put() { echo "publishing to $2... failed: msg: duplicate: have it already" >&2; return 123; }' later a "$f" >/dev/null; rc=$?
+is    "the relay has it already and says so with a no: a yes" "$rc $(waiting a | wc -l) $([[ -n "$(file a .Sent "${id:-none}")" ]]; echo $?)" "0 0 0"
+
+leave b --subject "a look at it" "text"
+check "\`list --all\` shows what is kept"                      "$(grep -qE "^  not sent yet +${id:0:8}  to b +a look at it$" <<<"$(mb a list --all)"; echo $?)"
+check "  \`list\` does not"                                    "$(mb a list | grep -q "${id:0:8}"; [[ $? == 1 ]]; echo $?)"
+exec 9< "$f"; flock 9; out="$(mb a delete "$id" 9<&-)"; rc=$?; exec 9<&-
+is    "while it is being sent it is not taken back"           "$(stays) $(grep -c 'is just being sent' <<<"$out")" "1 there 1"
+out="$(mb a delete "$id")"; rc=$?
+is    "then it is: no longer there, and never sent"           "$(stays) $(grep -c 'taken back' <<<"$out") $(file a .Sent "$id")" "0 gone 1 "
+
+# With `run`: what stays for another reason than an absent relay holds up no other letter, and is not tried at each look.
+mkdir "$T/count"; cat > "$T/count/nak" <<END
+#!/usr/bin/env bash
+[[ "\$1" == event && " \$* " != *" -k "* ]] && date +%s >> "$T/tries"
+exec "$(command -v nak)" "\$@"
+END
+chmod +x "$T/count/nak"
+leave c "no way to c"; none="$id"; way="$f"; sleep 1.1; leave b "after it"
+jq '.c.relays = ["elsewhere"]' "$T/whole" > "$list"; via=""; PATH="$T/count:$PATH" up a; via="$ONE"
+for _ in $(seq 600); do [[ -e "$f" ]] || break; sleep 0.1; done      # archived first, and only then out of the outbox
+is    "one without a way stays, the one behind it goes out"   "$([[ -n "$(file a .Sent "${id:-none}")" ]]; echo $?) $([[ -n "$way" && -s "$way" ]]; echo $?)" "0 0"
+for _ in $(seq 50); do mb a delete "$none" >/dev/null && break; sleep 0.1; done; cp "$T/whole" "$list"
+chmod a-w "$T/a/mail/.Sent/tmp"; : > "$T/tries"; out="$(mb a send b "no room for it")"; rc=$?
+id="$(sed -n 's/.*letter to b  (\([0-9a-f]\{64\}\)).*/\1/p' <<<"$out")"
+is    "sent, but it cannot be archived: exit 7, and what to do" "$rc ${#id} $(grep -c 'Do not send it again' <<<"$out")" "7 64 1"
+for _ in $(seq 600); do (( $(wc -l < "$T/tries") >= 3 )) && break; sleep 0.1; done
+gap="$(awk 'NR > 1 && (least == "" || $1 - last < least) {least = $1 - last} {last = $1} END {print least + 0}' "$T/tries")"
+check "  \`run\` tries it every MAILBOX_RETRY seconds, no more ($gap)" "$((gap >= 4 ? 0 : 1))"
+chmod u+w "$T/a/mail/.Sent/tmp"
+for _ in $(seq 300); do [[ -z "$(waiting a)" ]] && break; sleep 0.1; done; down a
+for _ in 1 2 3; do mb b fetch >/dev/null; [[ -n "$(file b . "${id:-none}")" ]] && break; done
+is    "  then it is archived, and b has it once"              "$(waiting a | wc -l) $(find "$T/a/mail/.Sent" "$T/b/mail/new" "$T/b/mail/cur" -type f -name "*.${id:-none}.*" | wc -l)" "0 2"
 }
 
 # --- killed while it is being sent --------------------------------------------------------------------------
@@ -357,9 +422,9 @@ jq --arg d "${P[d]}" '. + {d: {npub: "npub-d", pubkey_hex: $d}}' "$T/a/tools/nos
 via="$ONE"; out="$(mb d send b "text")"; rc=$?
 check "the relay says no: exit 4, its own words, not kept"    "$([[ "$rc" == 4 && -z "$(waiting d)" && "$(archived d)" == 0 ]] && grep -q 'NOT SENT: refused.*restricted: this key is not on the allowlist' <<<"$out"; echo $?)"
 via=""; reads d "$NOBODY" "$ONE"; mb d send b "text" >/dev/null; rc=$?
-check "nobody at the first, the second says no: kept"         "$([[ "$rc" == 3 && "$(waiting d | wc -l)" == 1 ]]; echo $?)"
+check "nobody at the first, the second says no: kept"         "$([[ "$rc" == 7 && "$(waiting d | wc -l)" == 1 ]]; echo $?)"
 reads d "$ONE" "$NOBODY"; mb d send b "text" >/dev/null; rc=$?
-check "the first says no, nobody at the second: kept"         "$([[ "$rc" == 3 && "$(waiting d | wc -l)" == 2 ]]; echo $?)"
+check "the first says no, nobody at the second: kept"         "$([[ "$rc" == 7 && "$(waiting d | wc -l)" == 2 ]]; echo $?)"
 reads d "$ONE" "$TWO"; later d "$(waiting d | head -1)" >/dev/null; rc=$?
 check "then both say no: gone, and not in .Sent"              "$([[ "$rc" == 4 && "$(waiting d | wc -l)" == 1 && "$(archived d)" == 0 ]]; echo $?)"
 jq 'del(.b)' "$list" > "$list.new" && mv "$list.new" "$list"; out="$(later d "$(waiting d)")"; rc=$?
@@ -413,6 +478,9 @@ forge b "$one" read 9x && forge b "$one" read 9999999999 && forge b "$one" gone 
 is    "nor a number that is none, nor a word that is none"    "$rc $(state "$one")" "0 left"
 two="$(sent "$(mb a send b "text")")"; forge b "$two" delivered ""; rc=$?
 is    "one from before, delivered: it has arrived"            "$rc $(state "$two")" "0 arrived"
+five="$(sent "$(mb a send b "text")")"; ack="$T/a/mail/.Acks/cur/$(date +%s)"
+: > "$ack.aa.ack-$five-read.b"; : > "$ack.bb.ack-$five-delivered.b"
+is    "  two from before, of the same second: read goes first" "$(mb a list --all | awk -v id="${five:0:8}" '$2 == id { print $1 }')" read
 envelope=""; four="$(sent "$(mb a send b --subject four "text")")"; mb b fetch >/dev/null; state "$four" >/dev/null; envelope=1
 is    "  also one that was fetched before the switch was on"  "$(mb a list --all | awk -v id="${four:0:8}" '$2 == id { print $1 }')" arrived
 
@@ -429,6 +497,10 @@ via="$NOBODY"; first="$(kept "$(mb a send b "text")")"; via="$ONE"
 anew="$(sent "$(mb a send b --first "$first" "text")")"; mb b fetch >/dev/null; mb b ack "$anew" left >/dev/null
 is    "for one sent anew they name the first one"             "$(on_relay "$first")" '[[1,"arrived",null],[2,"left",null]]'
 is    "  and its sender knows it, the first one still unsent"  "$(state "$anew" "$first")" left
+alone="$(sent "$(mb a send b "nobody fetches it")")"
+late="$( export AVATAR_ROOT="$T/a" NOSTR_MAILBOX_NSEC="${K[a]}" NOSTR_MAILBOX_RELAY="$via" MAILBOX_ENVELOPE=1 MAILBOX_ACK_OVERDUE=0
+    source "$program"; set +e; ack_overdue | cut -d' ' -f1 )"
+is    "  nor is it overdue, as one is that nobody took"        "$(grep -xF -e "$anew" -e "$alone" <<<"$late")" "$alone"
 
 no() { local out rc; out="$(mb "$@")"; rc=$?; [[ "$rc" == 1 && "$out" == *"$words"* ]]; }    # words=... <who> <arguments>: refused, and why
 check "another word is refused"                               "$(words="usage: mailbox ack" no b ack "$three" gone; echo $?)"
@@ -459,7 +531,8 @@ noted() { # <who> <key>: waits until its `run` is done with it, line or not
     local end=$((SECONDS + ${SEEN:-60}))
     until grep -qxF -- "$2" "$T/$1/mail/.run/said" 2>/dev/null; do (( SECONDS < end )) || return 1; sleep 0.1; done; }
 naks() { pgrep -f -- "nak req --auth --stream .*p=${P[$1]}"; }                     # <who> -> its streams
-twice() { jq -sc 'length - (map([.line, .way, .id, .n]) | unique | length)' "$T/$1.lines"; }     # <who> -> how many lines came that were there already
+twice() { # <who> -> how many lines came that were there already. Those of its relays have only their time to tell them apart
+    jq -sc 'length - (map([.line, .way, .id, .n] + (if .line == "relay" then [.at] else [] end)) | unique | length)' "$T/$1.lines"; }
 
 part_run() {
 check "with the switch off it is refused"                     "$(out="$(AVATAR_ROOT="$T/a" NOSTR_MAILBOX_NSEC="${K[a]}" NOSTR_MAILBOX_RELAY="$via" MAILBOX_ENVELOPE="" timeout 20 "$program" run 2>&1)"; rc=$?; [[ "$rc" == 1 && "$out" == *"only with MAILBOX_ENVELOPE=1"* ]]; echo $?)"
@@ -545,10 +618,29 @@ rc="${PIPESTATUS[0]}"; up b; seen b ".id == \"$six\" and .line == \"ack\""
 is    "nobody takes its lines: it ends, the next one says them" "$rc $(lines b ".id == \"$six\"" .line | xargs)" "1 letter ack"
 is    "  and the line that came again came only that once"     "$(twice b)" "1"
 
-chmod a-w "$T/b/mail/tmp"; seven="$(sent "$(mb a send b "no room for it")")"
+aways() { lines b '.line == "relay" and .state == "away"' .at | wc -l; }
+aways="$(aways)"; chmod a-w "$T/b/mail/tmp"; seven="$(sent "$(mb a send b "no room for it")")"
 for _ in $(seq 300); do grep -q "could not write ${seven:0:8}" "$T/b.err" && break; sleep 0.1; done
 before="$(lines b ".id == \"$seven\"" .line)"; chmod u+w "$T/b/mail/tmp"; seen b ".id == \"$seven\" and .line == \"ack\""
 is    "no room on the disk: no word of it, then it comes"     "$before|$(lines b ".id == \"$seven\"" .line | xargs)" "|letter ack"
+is    "  and its relay is not called away for it"             "$(aways)" "$aways"
+
+# Somebody has the lock and stands still, as after Ctrl-Z. One that waits for it without a limit gets it only when the holder ends.
+down b; claim="$T/b/mail/.run/claim"; mkdir "$T/scratch"
+( exec 9<> "$claim"; flock 9; : > "$T/held"; exec sleep 150 ) & holder=$!; PIDS+=( "$holder" )
+for _ in $(seq 100); do [[ -e "$T/held" ]] && break; sleep 0.1; done
+eight="$(sent "$(mb a send b "behind the lock")")"
+out="$(TMPDIR="$T/scratch" MAILBOX_RELAY_TIMEOUT=10 mb b fetch)"; rc=$?
+is    "the lock stands still: \`fetch\` ends with 6, names it"  "$rc $(grep -c "the lock $claim " <<<"$out") $(file b . "$eight") $(ls "$T/scratch" | wc -l)" "6 1  0"
+: > "$T/b.err"; aways="$(aways)"; up b
+for _ in $(seq 300); do grep -q "the lock $claim;" "$T/b.err" && break; sleep 0.1; done
+said="$(grep -c "the lock $claim;" "$T/b.err")"
+via="$NOBODY"; nine="$(kept "$(mb b send a "beside it")")"; via="$ONE"; seen b ".id == \"$nine\"" 30
+is    "  \`run\` says it and goes on: what it has goes out"   "$((said > 0)) $(lines b ".id == \"$nine\"" .way | head -1) $(( $(aways) - aways ))" '1 "out" 0'
+down b; rc=$?; kill -0 "$holder" 2>/dev/null
+is    "  and SIGTERM ends it, the lock still held"            "$? $rc" "0 0"
+kill "$holder"; wait "$holder" 2>/dev/null; up b; seen b ".id == \"$eight\" and .line == \"ack\""
+is    "  then it is taken in, once"                           "$(lines b ".id == \"$eight\"" .line | xargs)" "letter ack"
 }
 
 # --- its relay goes and comes back --------------------------------------------------------------------------
@@ -577,6 +669,7 @@ is    "one written meanwhile goes out and arrives, once"      "$(lines a ".id ==
       $'["letter","out"]\n["ack","in"] ["letter","in"]\n["ack","out"]'
 check "  the outbox is empty"                                 "$([[ -z "$(waiting a)" ]]; echo $?)"
 is    "one word that it is back, none at a start meanwhile"   "$(words a) $(words b)" '["away","back"] ["away","back"]'
+is    "  and nothing that was there before comes again"       "$(twice a) $(twice b)" "0 0"
 silent; down c; : > "$T/c.lines"; via="ws://127.0.0.1:$(head -1 "$T/silent")"; up c; seen c '.state == "away"'
 is    "one that takes the connection and is silent: away"     "$(words c)" '["away"]'
 is    "a \`send\` that heard the no itself: no line"          "$rc $(lines a '.line == "not_sent"' .id | wc -l)" "4 2"
