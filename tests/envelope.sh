@@ -352,6 +352,7 @@ lie() { echo "$(find "$box/cur" -type f 2>/dev/null | wc -l) $(find "$box/took" 
 stuck() { chmod a-w "$T/a/mail/.Sent/tmp"; out="$(mb a send "$@")"; rc=$?; id="$(sed -n 's/.*letter to b  (\([0-9a-f]\{64\}\)).*/\1/p' <<<"$out")"; id="${id:-none}"; }
 room() { chmod u+w "$T/a/mail/.Sent/tmp"; }
 came() { local _; for _ in 1 2 3; do mb b fetch >/dev/null; [[ -z "$(file b . "$1")" ]] || break; done; [[ -n "$(file b . "$1")" ]]; echo $?; }
+hdr_to() { sed -n '/^$/q; s/^To: //p' "${1:-/dev/null}"; }
 wait_for() { via="$NOBODY"; id="$(kept "$(mb a send b "$1")")"; id="${id:-none}"; via="$ONE"; }
 
 stuck b "one"
@@ -395,6 +396,38 @@ is    "  room again: archived, and its line"                   "$([[ -n "$(file 
 stuck b "damaged later"; room; f="$(find "$box/took" -name "*.$id")"; [[ -z "$f" ]] || { head -c 60 "$f" > "$T/short"; cat "$T/short" > "$f"; }
 out="$(later a "${f:-none}")"; rc=$?
 is    "its file is damaged then: gone, but not \`not_sent\`"   "$rc $(lie) $(grep -c 'a relay took' <<<"$out") $(find "$T/a/mail/.run/not_sent" -type f 2>/dev/null | wc -l)" "0 0 0 1 0"
+
+# Its copy takes the names from the registry.
+list="$T/a/tools/nostr-mailbox/registry.json"; cp "$list" "$T/whole"
+arrived() { local _; for _ in 1 2 3 4 5; do mb a fetch >/dev/null; grep -qE "^  arrived +${id:0:8}  to $1 " <<<"$(mb a list --all)" && break; done; echo $?; }
+stuck b "a registry half written"; room; f="$box/took/$(find "$box/took" -name "*.$id" -printf '%f')"
+mishap='head -c 60 "$T/whole" > "$MAILBOX_REGISTRY"' later a "$f" >/dev/null; rc=$?; cp "$T/whole" "$list"
+is    "the registry is cut short then: it stays"               "$rc $(lie)" "3 0 1"
+later a "$f" >/dev/null; rc=$?; f="$(file a .Sent "$id")"
+is    "  whole again: archived, to b, and b's ACK counts"      "$rc $(lie) $(hdr_to "$f") $(came "$id") $(arrived b)" "0 0 0 b <npub-b@nostr> 0 0"
+stuck b "to somebody without a name"; room; jq 'del(.b)' "$T/whole" > "$list"
+later a "$(find "$box/took" -name "*.$id")" >/dev/null; rc=$?; cp "$T/whole" "$list"; f="$(file a .Sent "$id")"
+is    "b is no longer in the registry then: to b's key"        "$rc $(lie) $(hdr_to "$f")" "0 0 0 ${P[b]} <${P[b]}@nostr>"
+is    "  b is in it again: b's ACK counts"                     "$(came "$id") $(arrived "${P[b]}")" "0 0"
+
+# What `not_sent` cannot know. On a busy machine the end can come before the relay has it.
+for n in 8 20 45; do
+    id="$(via="$NOBODY"; kept "$(mb a send b --exp "$n" "the yes got lost")")"; id="${id:-none}"
+    f="$(find "$box/cur" -name "*.$id")"; mishap="$unheard" later a "${f:-none}" >/dev/null; rc=$?; [[ "$rc" != 3 ]] || break
+done
+end="$(jq -r '.tags[] | select(.[0] == "expiration") | .[1]' "${f:-/dev/null}")"
+until (( $(date +%s) > ${end:-0} )); do sleep 0.1; done
+via="$NOBODY"; later a "${f:-none}" >/dev/null; got=$?; via="$ONE"
+is    "its yes got lost, no relay until its end: \`not_sent\`" "$rc $got $(lie)" "3 4 0 0"
+is    "  and that a relay may have it, as it has"              "$(jq -r .why "$T/a/mail/.run/not_sent/$id") $([[ -n "$(raw "$id" "$ONE")" ]]; echo $?)" "its end came first; a relay that did not answer may have it 0"
+
+# A mailbox last used by a program without that folder, and one that was never used.
+wait_for "no folder"; rmdir "$box/took"; out="$(mb a delete "$id")"; rc=$?
+is    "\`delete\` without the folder \`took\`: taken back"     "$rc $(lie) $(grep -c 'taken back' <<<"$out")" "0 0 0 1"
+wait_for "no folder"; rmdir "$box/took"; out="$(mb a delete "${id:0:8}")"; rc=$?
+is    "  by 8 characters too"                                  "$rc $(lie) $(grep -c 'taken back' <<<"$out")" "0 0 0 1"
+[[ ! -e "$T/c/mail" ]]; got=$?; out="$(mb c delete "$id")"; rc=$?
+is    "\`delete\` in a mailbox never used: 1, and it says why" "$got $rc $(grep -c 'no sent message with id' <<<"$out")" "0 1 1"
 }
 
 # --- a mistake of a moment takes no letter away; what is kept is seen, and can be taken back ----------------
@@ -821,7 +854,7 @@ for n in 6 16 40; do     # on a busy machine the end can come before the letter 
 done
 large="$(kept "$(mb a send b "$(printf '%05000d' 0)")")"; meanwhile="$(kept "$(mb a send b "meanwhile")")"
 seen a '.line == "not_sent"'
-is    "over before the relay is back: a line, and why"        "$(lines a '.line == "not_sent"' '[.id, .to, .why]')" "[\"$over\",\"b\",\"its end came first\"]"
+is    "over before the relay is back: a line, and why"        "$(lines a '.line == "not_sent"' '[.id, .to, .why]')" "[\"$over\",\"b\",\"its end came first; a relay that did not answer may have it\"]"
 most=3000 relay one "$P1"
 seen a ".line == \"not_sent\" and .id == \"$large\""
 is    "back, and it says no to one: a line, and its words"    "$(lines a ".line == \"not_sent\" and .id == \"$large\"" '[.to, (.why | contains("event too large"))]')" '["b",true]'

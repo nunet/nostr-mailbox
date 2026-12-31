@@ -291,11 +291,12 @@ on stderr and tries again. Nothing is lost by it: the letters are still on the r
 |---|---|---|
 | `letter` | one came (`way` `in`) or was sent (`out`) | `to` `from` `be` `id` `first` `cause` `trace` `channel` `exp` `cont` `msg` `sig` |
 | `ack` | one came or was sent | `way` `id` `n` `state` `agent` `from` `to` `exp` `sig` |
-| `not_sent` | a letter from the outbox was refused, or its end came first | `id` `to` `why` |
+| `not_sent` | a letter from the outbox was refused, or its end came first. No proof that it did not arrive: a relay that was asked and did not answer may have it | `id` `to` `why` |
 | `nobody` | a letter has no ACK after the last question, or at its end | `id` `to` |
 | `relay` | `state` `away`: no relay is there; `back`: one is there again | |
 
-A field without a value is left out. `be` is the letter's `--type`, `cause` the letter it
+A field without a value is left out. `to` is a name, or the key of somebody whom the registry
+does not name. `be` is the letter's `--type`, `cause` the letter it
 answers, `trace` the first letter of the story. `msg` is the body: the object itself if the
 body is a JSON object, else a string.
 

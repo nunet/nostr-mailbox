@@ -831,7 +831,7 @@ ack_take() { # <id> <event> ; counts in its caller's n and failed
         return 0
     fi
     sent_to="$(hdr "$f" To | cut -d' ' -f1)"
-    [[ "$sent_to" == "$who" ]] || return 0          # not from the addressee
+    [[ "$sent_to" == "$who" || "$sent_to" == "$author" ]] || return 0       # not from the addressee
     # Asked, because the caller runs this inside $( ), where errexit is off.
     if ! { printf '%s' "$ev" > "$ACKS/tmp/x.$$" \
            && mv "$ACKS/tmp/x.$$" "$ACKS/cur/$(jq -r '.created_at' <<<"$ev").$id.ack-$msg-$state$number.$MAILBOX_AVATAR"; }; then
@@ -933,6 +933,8 @@ render() { # event JSON on stdin -> RFC 5322 on stdout
     # outgoing mail too, and there the addressee is the other avatar.
     to_hex=$(jq -r '(.tags[] | select(.[0]=="p") | .[1]) // ""' <<<"$ev" | head -1)
     to_name="$(reg_name "$to_hex")"
+    # One of ours whose addressee has no name in the registry: their key, never our own name.
+    if [[ -z "$to_name" && "$from_hex" == "$MY_HEX" && -n "$to_hex" ]]; then to_name="$to_hex"; fi
     [[ -n "$to_name" ]] || to_name="$MAILBOX_AVATAR"
     # The sender is the author key, named by our own registry -- never a name the
     # event carries: a clear "from_name" tag let any member sign as itself and show
@@ -940,11 +942,12 @@ render() { # event JSON on stdin -> RFC 5322 on stdout
     from_name="$(reg_name "$from_hex")"
     [[ -n "$from_name" ]] || from_name="unknown"
     from_npub="$(reg_npub "$from_name")"
+    local to_npub; to_npub="$(reg_npub "$to_name")"
 
     printf 'Message-ID: <%s@nostr>\n' "$id"
     printf 'Date: %s\n' "$(date -u -R -d "@$created")"
     printf 'From: %s <%s@nostr>\n' "$from_name" "${from_npub:-$from_hex}"
-    printf 'To: %s <%s@nostr>\n' "$to_name" "$(reg_npub "$to_name")"
+    printf 'To: %s <%s@nostr>\n' "$to_name" "${to_npub:-$to_hex}"
     printf 'Subject: %s\n' "$subject"
     [[ -n "$reply_to" ]] && printf 'In-Reply-To: <%s@nostr>\n' "$reply_to"
     # Headers, so the archive -- the only record -- says what a team message is.
@@ -1045,11 +1048,12 @@ outbox_send() { # sends OUT_FILE
     (( rc <= 1 )) && ev="$(tr -d '\000' < "$OUT_FILE")" || { PUBLISH_WHY="it cannot be read just now"; return "$RC_TIMEOUT"; }
     if (( rc && took )); then warn "a relay took $id, but its file here is damaged: there is no copy of it"; rm -f "$OUT_FILE"; return 0
     elif (( rc )); then PUBLISH_WHY="its file is damaged, the letter is lost"; rc="$RC_REFUSED"
-    elif (( took )); then :
     elif ! to="$(jq -er --slurpfile ev "$OUT_FILE" 'first($ev[0].tags[] | select(.[0] == "p"))[1] as $k
             | [to_entries[] | select(.value.pubkey_hex == $k) | .key][0] // ""' "$MAILBOX_REGISTRY" 2>/dev/null)"; then
         PUBLISH_WHY="the registry cannot be read just now"; return "$RC_TIMEOUT"
+    elif (( took )); then :
     elif printf '%s' "$ev" | envelope_over; then PUBLISH_WHY="its end came first"; rc="$RC_REFUSED"
+        (( ! OUT_LATE )) || PUBLISH_WHY+="; a relay that did not answer may have it"
     elif [[ -z "$to" ]]; then PUBLISH_WHY="whom it is for is no longer in the registry"; rc="$RC_REFUSED"
     elif publish_to "$to" "$ev" >/dev/null; then
         if mv "$OUT_FILE" "$OUTBOX/took/$name"; then OUT_FILE="$OUTBOX/took/$name"; fi       # else it is sent once more
@@ -1469,6 +1473,7 @@ cmd_reply() {
 # afterwards and say plainly if it is still there.
 cmd_delete() {
     local id="${1:?usage: mailbox delete <event-id>}" f kept="" served word
+    md_init
     if (( ENVELOPE )) && [[ "$id" =~ ^[0-9a-f]{8,63}$ ]]; then       # `list` prints the first 8; two that begin so: none is meant
         f="$(find "$OUTBOX"/{cur,took} "$SENT/cur" -type f -name "*.$id*" 2>/dev/null | sed -E 's|.*/[0-9]+\.([0-9a-f]{64}).*|\1|' | sort -u)"
         [[ ! "$f" =~ ^[0-9a-f]{64}$ ]] || id="$f"
