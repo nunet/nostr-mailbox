@@ -588,13 +588,18 @@ is    "  and one ACK for each"                                "$(lines b '.line 
 
 # It stands still with a letter in its hands, and that one is taken and read by hand: taken once more, it would be there again as a new one.
 # Not with a lock in its hands: a fetch by hand would wait for that one for ever.
-for _ in $(seq 200); do
-    kill -STOP "${RUNS[b]}"; flock -n "$T/b/mail/.run/claim" true && flock -n "$T/b/mail/.Acks/out/.lock" true && break
-    kill -CONT "${RUNS[b]}"; sleep 0.05
+# Its stream can be down at that moment, and it alone begins a new one: then it goes on until it has that letter, and stops once more for another.
+for n in 1 2 3; do
+    for _ in $(seq 200); do
+        kill -STOP "${RUNS[b]}"; flock -n "$T/b/mail/.run/claim" true && flock -n "$T/b/mail/.Acks/out/.lock" true && break
+        kill -CONT "${RUNS[b]}"; sleep 0.05
+    done
+    still="$(sent "$(mb a send b "while it stands still")")"
+    for _ in $(seq 300); do grep -rqs "$still" "$T/b/mail/.run/in" && break; sleep 0.1; done
+    before="$(grep -rls "$still" "$T/b/mail/.run/in" | wc -l)"; (( before || n == 3 )) && break
+    kill -CONT "${RUNS[b]}"; seen b ".id == \"$still\" and .line == \"ack\""
 done
-still="$(sent "$(mb a send b "while it stands still")")"
-for _ in $(seq 300); do grep -rqs "$still" "$T/b/mail/.run/in" && break; sleep 0.1; done
-before="$(grep -rls "$still" "$T/b/mail/.run/in" | wc -l)"; { mb b fetch; mb b read "$still"; } >/dev/null; kill -CONT "${RUNS[b]}"
+{ mb b fetch; mb b read "$still"; } >/dev/null; kill -CONT "${RUNS[b]}"
 for _ in $(seq 300); do grep -rqs "$still" "$T/b/mail/.run/in" || break; sleep 0.1; done
 is    "one that was taken by hand is not taken again"         "$before $(find "$T/b/mail/new" "$T/b/mail/cur" -name "*.$still.*" | wc -l)" "1 1"
 
